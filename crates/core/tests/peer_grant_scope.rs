@@ -2194,6 +2194,7 @@ fn wo_119c2_remote_list_dir_read_file_and_list_changes_enforce_grants_and_sandbo
             host_id: server_id.clone(),
             shared_workspace_id: "sws-files-a".into(),
             relative_path: Some("src".into()),
+            source: workbench_core::command::RemoteWorkspaceDirSource::RightPanel,
         })
         .unwrap();
     let dir_entries = recv_matching(&peer_a, Duration::from_secs(5), |ev| match ev {
@@ -2202,6 +2203,7 @@ fn wo_119c2_remote_list_dir_read_file_and_list_changes_enforce_grants_and_sandbo
             shared_workspace_id,
             relative_path,
             entries,
+            ..
         } if host_id == server_id
             && shared_workspace_id == "sws-files-a"
             && relative_path == "src" =>

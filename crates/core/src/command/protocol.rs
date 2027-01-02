@@ -44,9 +44,10 @@ use crate::model::{
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, PeerGrantDraft, PeerPermissionGrant,
-    RelayTlsConfig, RemoteCapabilitiesResponse, RemoteChangeSummary, RemoteDirEntry,
-    RemoteHostThreadsPage, RemoteInteractionAction, RemotePendingInteraction, RemoteResyncReason,
-    RemoteScheduledTaskSummary, RemoteThreadSummary, RemoteThreadViewUpdate, SharedWorkspaceRecord,
+    RelayTlsConfig, RemoteCapabilitiesResponse, RemoteChangeSummary, RemoteContextProposalDecision,
+    RemoteDirEntry, RemoteHostThreadsPage, RemoteInteractionAction, RemotePendingInteraction,
+    RemotePinnedOutputAction, RemoteResyncReason, RemoteScheduledTaskSummary, RemoteThreadSummary,
+    RemoteThreadViewUpdate, SharedWorkspaceRecord,
 };
 use crate::process::ProcessTreeTelemetry;
 
@@ -494,6 +495,15 @@ impl CoreRuntimeConfig {
 }
 
 pub use UiCommand as CoreCommand;
+
+/// Caller surface originating a remote `list_dir` RPC so `@file` autocomplete failures never
+/// disturb the right-hand file browser panel (`WO-211B` P1-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RemoteWorkspaceDirSource {
+    #[default]
+    RightPanel,
+    MentionAutocomplete,
+}
 
 /// Explicitly typed commands dispatched from GPUI to the Rust core runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -998,10 +1008,12 @@ pub enum UiCommand {
         host_id: String,
         thread_id: String,
     },
-    /// Queries caller-scoped harnesses, models, and capabilities from a remote paired host (`WO-119C-1`).
+    /// Queries caller-scoped harnesses, models, and capabilities from a remote paired host (`WO-119C-1`, `WO-206`, `WO-211B`).
+    /// When `refresh == true`, asks a WO-206+ host to trigger a live catalog refresh before responding.
     LoadRemoteCapabilities {
         host_id: String,
         shared_workspace_id: Option<String>,
+        refresh: bool,
     },
     /// Updates model/thinking/permission config on an existing remote thread without touching local defaults (`WO-119C-1`, `WO-211A`).
     UpdateRemoteThreadConfig {
@@ -1038,11 +1050,12 @@ pub enum UiCommand {
         after_seq: Option<i64>,
         limit: usize,
     },
-    /// Lists direct entries of a scoped directory inside an authorized remote shared workspace (`WO-119C-2`).
+    /// Lists direct entries of a scoped directory inside an authorized remote shared workspace (`WO-119C-2`, `WO-211B` P1-05).
     LoadRemoteWorkspaceDir {
         host_id: String,
         shared_workspace_id: String,
         relative_path: Option<String>,
+        source: RemoteWorkspaceDirSource,
     },
     /// Reads a bounded read-only file preview inside an authorized remote shared workspace (`WO-119C-2`).
     ReadRemoteWorkspaceFile {
@@ -1059,18 +1072,19 @@ pub enum UiCommand {
     /// Closes the active remote thread view, unsubscribes on the peer, and evicts its cache (`M6-05`).
     CloseRemoteThread,
     /// Sends a follow-up user prompt (with optional cross-host thread references) to an open remote
-    /// thread over mTLS `thread_send` (`M6-06`).
+    /// thread over mTLS `thread_send` (`M6-06`, `WO-211B`).
     SendRemoteThreadPrompt {
         host_id: String,
         thread_id: String,
         shared_workspace_id: Option<String>,
         content: String,
         references: Vec<ThreadReference>,
+        steer: bool,
         draft_key: String,
         draft_version: u64,
         submission_id: String,
     },
-    /// Sends a follow-up user prompt with inline annotations to an open remote thread (`V3-11`).
+    /// Sends a follow-up user prompt with inline annotations to an open remote thread (`V3-11`, `WO-211B`).
     SendRemoteAnnotatedPrompt {
         host_id: String,
         thread_id: String,
@@ -1078,13 +1092,14 @@ pub enum UiCommand {
         content: String,
         references: Vec<ThreadReference>,
         annotations: Vec<DraftAnnotation>,
+        steer: bool,
         draft_key: String,
         draft_version: u64,
         submission_id: String,
     },
     /// Cross-host media & file prompt variant: uploads local images/files via WO-195 chunked RPCs
     /// before dispatching `thread_send` (fails cleanly if remote host lacks `attachment_upload_v1`,
-    /// NEVER silently drops images or files, `WO-211A`).
+    /// NEVER silently drops images or files, `WO-211A`, `WO-211B`).
     SendRemoteMediaPrompt {
         host_id: String,
         thread_id: String,
@@ -1094,9 +1109,48 @@ pub enum UiCommand {
         annotations: Vec<DraftAnnotation>,
         images: Vec<crate::model::ImageAttachment>,
         files: Vec<crate::model::FilePathAttachment>,
+        steer: bool,
         draft_key: String,
         draft_version: u64,
         submission_id: String,
+    },
+    /// Loads pending context retention proposals for an authorized remote thread (`WO-207`, `WO-211B`).
+    LoadRemoteContextProposals {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        view_generation: Option<u64>,
+        request_seq: u64,
+    },
+    /// Resolves (approve fact / approve credential guide / ignore) a pending context proposal on
+    /// an authorized remote thread (`WO-207`, `WO-211B`).
+    ResolveRemoteContextProposal {
+        operation_id: String,
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        proposal_id: String,
+        decision: RemoteContextProposalDecision,
+        view_generation: Option<u64>,
+        request_seq: u64,
+    },
+    /// Loads pinned reading-bookmark outputs for an authorized remote thread (`WO-209`, `WO-211B`).
+    LoadRemotePinnedOutputs {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        view_generation: Option<u64>,
+        request_seq: u64,
+    },
+    /// Pins, unpins, or clears pinned reading-bookmark outputs on an authorized remote thread (`WO-209`, `WO-211B`).
+    SetRemotePinnedOutput {
+        operation_id: String,
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        action: RemotePinnedOutputAction,
+        view_generation: Option<u64>,
+        request_seq: u64,
     },
     /// Resolves a pending approval or structured question on a paired remote host over mTLS
     /// `resolve_interaction` RPC (`V3-06`). Strictly manual desktop UI click only; NEVER exposed
@@ -1474,6 +1528,10 @@ impl UiCommand {
             | Self::SendRemoteMediaPrompt { .. } => {
                 "SendRemoteThreadPrompt"
             }
+            Self::LoadRemoteContextProposals { .. } => "LoadRemoteContextProposals",
+            Self::ResolveRemoteContextProposal { .. } => "ResolveRemoteContextProposal",
+            Self::LoadRemotePinnedOutputs { .. } => "LoadRemotePinnedOutputs",
+            Self::SetRemotePinnedOutput { .. } => "SetRemotePinnedOutput",
             Self::ResolveRemoteInteraction { .. } => "ResolveRemoteInteraction",
             Self::ReconcileRemoteDelegations { .. } => "ReconcileRemoteDelegations",
             Self::RemoteRenameThread { .. } => "RemoteRenameThread",
@@ -2037,6 +2095,7 @@ pub enum CoreEvent {
         snapshot: TranscriptPage,
         pending_interactions: Vec<PendingInteractionRef>,
         subscription_id: u64,
+        view_generation: u64,
     },
     /// Live incremental update applied to the currently open remote thread view (`M6-05`).
     RemoteThreadUpdated {
@@ -2069,7 +2128,10 @@ pub enum CoreEvent {
         submission_id: String,
     },
     /// Prompt rejected or failed over mTLS `thread_send`, tagged with exact `submission_id` so UI
-    /// correlates direct vs queued submissions without FIFO guessing (`WO-211A`).
+    /// correlates direct vs queued submissions without FIFO guessing (`WO-211A`, `WO-211B` R5-P1-03).
+    /// `is_unconfirmed_timeout` is `true` only when the prompt/steer was already dispatched and
+    /// confirmation timed out (`504` / `steer_timeout_unconfirmed` / post-dispatch `rpc_timeout`),
+    /// so UI routes it to manual-only `UnconfirmedTimeout` recovery instead of confirmed rollback.
     RemotePromptFailed {
         host_id: String,
         thread_id: String,
@@ -2077,6 +2139,7 @@ pub enum CoreEvent {
         submission_id: String,
         message: String,
         is_transport_error: bool,
+        is_unconfirmed_timeout: bool,
     },
     /// New remote thread created authoritatively on the peer host, decoupled from subsequent live
     /// view subscription (`WO-211A`).
@@ -2100,8 +2163,11 @@ pub enum CoreEvent {
         host_id: String,
         thread_id: String,
     },
-    /// Caller-scoped effective capabilities loaded from a remote paired host (`WO-119C-1`).
-    RemoteCapabilitiesLoaded(RemoteCapabilitiesResponse),
+    /// Caller-scoped effective capabilities loaded from a remote paired host (`WO-119C-1`, `WO-211B` R2-P2-04).
+    RemoteCapabilitiesLoaded {
+        capabilities: RemoteCapabilitiesResponse,
+        refresh_epoch: u64,
+    },
     /// Remote thread model/thinking/permission configuration updated authoritatively on the callee (`WO-119C-1`, `WO-211A`).
     RemoteThreadConfigUpdated {
         host_id: String,
@@ -2120,12 +2186,21 @@ pub enum CoreEvent {
         bytes: Option<Vec<u8>>,
         error: Option<String>,
     },
-    /// Scoped directory listing loaded from an authorized remote shared workspace (`WO-119C-2`).
+    /// Scoped directory listing loaded from an authorized remote shared workspace (`WO-119C-2`, `WO-211B` P1-05).
     RemoteWorkspaceDirLoaded {
         host_id: String,
         shared_workspace_id: String,
         relative_path: String,
         entries: Vec<RemoteDirEntry>,
+        source: RemoteWorkspaceDirSource,
+    },
+    /// Scoped directory listing failed for an authorized remote shared workspace (`WO-211B` P1-05).
+    RemoteWorkspaceDirFailed {
+        host_id: String,
+        shared_workspace_id: String,
+        relative_path: String,
+        source: RemoteWorkspaceDirSource,
+        message: String,
     },
     /// Bounded read-only file preview loaded from an authorized remote shared workspace (`WO-119C-2`).
     RemoteWorkspaceFileLoaded {
@@ -2229,6 +2304,58 @@ pub enum CoreEvent {
         host_id: String,
         method: String,
         message: String,
+    },
+    /// Pending context retention proposals loaded for a remote thread (`WO-207`, `WO-211B`).
+    /// When talking to a legacy host lacking `context_proposals_v1`, `supported == false` with empty list.
+    RemoteContextProposalsLoaded {
+        host_id: String,
+        thread_id: String,
+        pending_proposals: Vec<crate::context::ContextProposal>,
+        supported: bool,
+        view_generation: Option<u64>,
+        request_seq: u64,
+    },
+    /// Correlated outcome of resolving a pending context retention proposal on a remote host (`WO-207`, `WO-211B`).
+    RemoteContextProposalResolved {
+        operation_id: String,
+        host_id: String,
+        thread_id: String,
+        proposal_id: String,
+        ok: bool,
+        already_resolved: bool,
+        pending_proposals: Vec<crate::context::ContextProposal>,
+        error_message: Option<String>,
+        view_generation: Option<u64>,
+        request_seq: u64,
+    },
+    /// Pinned reading-bookmark outputs loaded for a remote thread (`WO-209`, `WO-211B`).
+    /// When talking to a legacy host lacking `pinned_outputs_v1`, `supported == false` with empty list.
+    RemotePinnedOutputsLoaded {
+        host_id: String,
+        thread_id: String,
+        pinned_outputs: Vec<ThreadPinnedOutput>,
+        supported: bool,
+        view_generation: Option<u64>,
+        request_seq: u64,
+    },
+    /// Authoritative remote pinned outputs updated after a `set_pinned_output` RPC (`WO-209`, `WO-211B`).
+    RemotePinnedOutputsUpdated {
+        operation_id: Option<String>,
+        host_id: String,
+        thread_id: String,
+        pinned_outputs: Vec<ThreadPinnedOutput>,
+        view_generation: Option<u64>,
+        request_seq: u64,
+    },
+    /// Correlated failure of a `set_pinned_output` RPC so the UI rolls back optimistic pin/unpin/clear state (`WO-211B` P1-04).
+    RemotePinnedOutputFailed {
+        operation_id: String,
+        host_id: String,
+        thread_id: String,
+        message: String,
+        unsupported: bool,
+        view_generation: Option<u64>,
+        request_seq: u64,
     },
     /// A local thread was branched via native harness fork or explicit excerpt fallback (`V3-19`).
     ThreadForked {

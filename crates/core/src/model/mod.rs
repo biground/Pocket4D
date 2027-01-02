@@ -2726,8 +2726,12 @@ pub struct ActiveRemoteThreadState {
     pub host_display_name: String,
     pub shared_workspace_id: String,
     pub subscription_id: u64,
+    /// Monotonic view generation assigned on each `OpenRemoteThread` (differentiates A->B->A reopens, `WO-211B` P1-03).
+    pub view_generation: u64,
     pub summary: RemoteThreadSummary,
     pub items_by_seq: BTreeMap<i64, SequencedTranscriptItem>,
+    /// Parallel O(1) index map aligned 1:1 with `thread.transcript` (`WO-211B` P2-04).
+    pub transcript_item_seqs: Vec<i64>,
     pub thread: ThreadSummary,
     pub resync_notice: Option<String>,
 }
@@ -2762,6 +2766,7 @@ impl ActiveRemoteThreadState {
         for entry in snapshot.items {
             items_by_seq.insert(entry.item_seq, entry);
         }
+        let transcript_item_seqs: Vec<i64> = items_by_seq.keys().copied().collect();
         let transcript: Vec<TranscriptItem> =
             items_by_seq.values().map(|e| e.item.clone()).collect();
         let pending_interactions: Vec<PendingInteractionRef> =
@@ -2821,8 +2826,10 @@ impl ActiveRemoteThreadState {
             host_display_name,
             shared_workspace_id: summary.shared_workspace_id.clone(),
             subscription_id,
+            view_generation: 0,
             summary,
             items_by_seq,
+            transcript_item_seqs,
             thread,
             resync_notice: None,
         }
@@ -2833,6 +2840,7 @@ impl ActiveRemoteThreadState {
     }
 
     fn rebuild_transcript_vec(&mut self) {
+        self.transcript_item_seqs = self.items_by_seq.keys().copied().collect();
         self.thread.transcript = self
             .items_by_seq
             .values()
@@ -3424,10 +3432,15 @@ pub struct WorkbenchStore {
     pub remote_host_states: BTreeMap<String, RemoteHostSidebarState>,
     /// Currently open single remote thread view (evicted immediately on switch/close, `M6-05`/`M6-06`).
     pub active_remote_thread: Option<ActiveRemoteThreadState>,
+    /// Monotonic counter used to assign distinct `view_generation` values when opening remote views (`WO-211B` P1-03).
+    next_remote_view_generation: u64,
     /// Active remote new-thread draft state when creating a session inside a remote shared workspace (`WO-119C-1`).
     pub remote_new_thread_draft: Option<RemoteNewThreadDraft>,
     /// Cached caller-scoped capabilities from paired remote hosts keyed by `(host_id, shared_workspace_id_or_empty)` (`WO-119C-1`).
     pub remote_capabilities_cache: BTreeMap<(String, String), RemoteCapabilitiesResponse>,
+    /// Per-host monotonic capability refresh epoch; host-level refreshes advance the epoch and
+    /// drop late workspace-scoped receipts initiated before the refresh (`WO-211B` R2-P2-04).
+    pub capabilities_refresh_epoch: BTreeMap<String, u64>,
     /// Persisted archived local threads displayed in the Settings "已归档" page (`WO-007`).
     pub archived_threads: Vec<ArchivedThreadRecord>,
     /// Currently previewed archived thread opened from Settings without returning it to the sidebar (`WO-007`).
@@ -3558,8 +3571,10 @@ impl WorkbenchStore {
             scheduled_thread_links: BTreeMap::new(),
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
+            next_remote_view_generation: 0,
             remote_new_thread_draft: None,
             remote_capabilities_cache: BTreeMap::new(),
+            capabilities_refresh_epoch: BTreeMap::new(),
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
             prompt_anchors: HashMap::new(),
@@ -3662,8 +3677,10 @@ impl WorkbenchStore {
             scheduled_thread_links: BTreeMap::new(),
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
+            next_remote_view_generation: 0,
             remote_new_thread_draft: None,
             remote_capabilities_cache: BTreeMap::new(),
+            capabilities_refresh_epoch: BTreeMap::new(),
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
             prompt_anchors: HashMap::new(),
@@ -4387,8 +4404,10 @@ impl WorkbenchStore {
             scheduled_thread_links: BTreeMap::new(),
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
+            next_remote_view_generation: 0,
             remote_new_thread_draft: None,
             remote_capabilities_cache: BTreeMap::new(),
+            capabilities_refresh_epoch: BTreeMap::new(),
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
             prompt_anchors: HashMap::new(),
@@ -6282,7 +6301,7 @@ impl WorkbenchStore {
         is_scanning_skills: bool,
         folded_manually_expanded: bool,
     ) -> SlashMenuProjection {
-        let is_remote = self.active_remote_thread.is_some();
+        let is_remote = self.is_remote_composer_target();
         let active_harness = self.active_harness();
         if is_remote {
             return SlashMenuProjection::build_unified(
@@ -7266,6 +7285,25 @@ impl WorkbenchStore {
         pending_interactions: Vec<PendingInteractionRef>,
         subscription_id: u64,
     ) {
+        self.apply_remote_thread_opened_with_pending_and_generation(
+            host_id,
+            summary,
+            snapshot,
+            pending_interactions,
+            subscription_id,
+            0,
+        );
+    }
+
+    pub fn apply_remote_thread_opened_with_pending_and_generation(
+        &mut self,
+        host_id: String,
+        summary: RemoteThreadSummary,
+        snapshot: TranscriptPage,
+        pending_interactions: Vec<PendingInteractionRef>,
+        subscription_id: u64,
+        view_generation: u64,
+    ) {
         let display_name = self.peer_display_name(&host_id);
         self.cache_remote_summary_if_pinned(&host_id, &summary);
         let entry = self.remote_host_states.entry(host_id.clone()).or_default();
@@ -7284,7 +7322,15 @@ impl WorkbenchStore {
         if self.persistence_backed {
             self.evict_inactive_thread_caches(None);
         }
-        let opened = ActiveRemoteThreadState::from_opened_with_pending(
+        let assigned_gen = if view_generation > 0 {
+            self.next_remote_view_generation =
+                self.next_remote_view_generation.max(view_generation);
+            view_generation
+        } else {
+            self.next_remote_view_generation = self.next_remote_view_generation.saturating_add(1);
+            self.next_remote_view_generation
+        };
+        let mut opened = ActiveRemoteThreadState::from_opened_with_pending(
             host_id,
             display_name,
             summary,
@@ -7292,6 +7338,7 @@ impl WorkbenchStore {
             pending_interactions,
             subscription_id,
         );
+        opened.view_generation = assigned_gen;
         self.sync_remote_host_pending_for_thread(&opened.summary, &opened.thread.pending_interactions);
         self.active_remote_thread = Some(opened);
         self.bump_transcript_revision();
@@ -7412,6 +7459,8 @@ impl WorkbenchStore {
     }
 
     pub fn apply_remote_thread_closed(&mut self, host_id: &str, thread_id: &str) -> bool {
+        let key = Self::remote_draft_key(host_id, thread_id);
+        self.pinned_outputs.remove(&key);
         if self
             .active_remote_thread
             .as_ref()
@@ -7425,7 +7474,8 @@ impl WorkbenchStore {
     }
 
     pub fn close_active_remote_thread(&mut self) -> bool {
-        if self.active_remote_thread.take().is_some() {
+        if let Some(closed) = self.active_remote_thread.take() {
+            self.pinned_outputs.remove(&closed.draft_key());
             self.bump_transcript_revision();
             true
         } else {
@@ -7649,10 +7699,52 @@ impl WorkbenchStore {
         updated
     }
 
+    /// Returns the current capability refresh epoch for `host_id` (`WO-211B` R2-P2-04).
+    pub fn capabilities_refresh_epoch_for(&self, host_id: &str) -> u64 {
+        self.capabilities_refresh_epoch
+            .get(host_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Records caller-scoped effective capabilities from a remote paired host and aligns any
     /// matching remote new-thread draft to permitted harness/model options (`WO-119C-1`).
     pub fn apply_remote_capabilities_loaded(&mut self, caps: RemoteCapabilitiesResponse) {
+        let _ = self.apply_remote_capabilities_loaded_with_epoch(caps, None);
+    }
+
+    /// Records caller-scoped effective capabilities guarded by per-host `capabilities_refresh_epoch`
+    /// (`WO-211B` R2-P2-04). Host-level refreshes advance the epoch and invalidate stale workspace
+    /// caches; late workspace-scoped receipts carrying an older epoch are dropped (`returns false`).
+    pub fn apply_remote_capabilities_loaded_with_epoch(
+        &mut self,
+        caps: RemoteCapabilitiesResponse,
+        refresh_epoch: Option<u64>,
+    ) -> bool {
         let key_sw = caps.shared_workspace_id.clone().unwrap_or_default();
+        let current_epoch = self.capabilities_refresh_epoch_for(&caps.host_id);
+        if let Some(ep) = refresh_epoch
+            && ep < current_epoch
+        {
+            return false;
+        }
+        if key_sw.is_empty() {
+            let next_epoch = match refresh_epoch {
+                Some(ep) => current_epoch.max(ep),
+                None => current_epoch.saturating_add(1),
+            };
+            self.capabilities_refresh_epoch
+                .insert(caps.host_id.clone(), next_epoch);
+            // Host-level capability refresh invalidates stale workspace-scoped caches for this
+            // host so subsequent lookups immediately observe updated catalogs/features (`WO-211B` P2-03).
+            self.remote_capabilities_cache
+                .retain(|(h, sw), _| h != &caps.host_id || sw.is_empty());
+        } else if let Some(ep) = refresh_epoch
+            && ep > current_epoch
+        {
+            self.capabilities_refresh_epoch
+                .insert(caps.host_id.clone(), ep);
+        }
         self.remote_capabilities_cache
             .insert((caps.host_id.clone(), key_sw.clone()), caps.clone());
         if !key_sw.is_empty() {
@@ -7681,6 +7773,7 @@ impl WorkbenchStore {
                 }
             }
         }
+        true
     }
 
     pub fn extract_cached_remote_excerpt(
@@ -10905,6 +10998,115 @@ impl WorkbenchStore {
             .unwrap_or(&[])
     }
 
+    /// Canonical key in `self.pinned_outputs` for the currently displayed thread (`thread_id` for
+    /// local threads; `remote::<host_id>::<thread_id>` for remote threads so colliding remote
+    /// thread IDs across hosts stay strictly isolated, `WO-211B`).
+    pub fn active_pinned_outputs_key(&self) -> Option<String> {
+        if let Some(ref remote) = self.active_remote_thread {
+            Some(remote.draft_key())
+        } else {
+            self.active_thread_id.clone()
+        }
+    }
+
+    /// Returns the active display thread's pinned outputs (local or remote, `WO-211B`).
+    pub fn active_display_pinned_outputs(&self) -> &[ThreadPinnedOutput] {
+        self.active_pinned_outputs_key()
+            .as_deref()
+            .map(|key| self.pinned_outputs_for(key))
+            .unwrap_or(&[])
+    }
+
+    /// Returns `true` when `item_id` is pinned on the currently displayed thread (local or remote).
+    pub fn active_display_is_output_pinned(&self, item_id: &str) -> bool {
+        self.active_display_pinned_outputs()
+            .iter()
+            .any(|p| p.item_id == item_id)
+    }
+
+    /// Returns `true` when the paired remote host advertises WO-209 `pinned_outputs_v1` and allows
+    /// sending/mutating pinned bookmarks (`WO-211B`).
+    pub fn remote_supports_pinned_outputs(
+        &self,
+        host_id: &str,
+        shared_workspace_id: Option<&str>,
+    ) -> bool {
+        self.remote_capabilities_for(host_id, shared_workspace_id)
+            .is_some_and(|c| {
+                c.capabilities.allow_send
+                    && c.features
+                        .iter()
+                        .any(|f| f == crate::peer::FEATURE_PINNED_OUTPUTS_V1)
+            })
+    }
+
+    /// Returns `true` when the paired remote host advertises WO-207 `context_proposals_v1` (`WO-211B`).
+    pub fn remote_supports_context_proposals(
+        &self,
+        host_id: &str,
+        shared_workspace_id: Option<&str>,
+    ) -> bool {
+        self.remote_capabilities_for(host_id, shared_workspace_id)
+            .is_some_and(|c| {
+                c.features
+                    .iter()
+                    .any(|f| f == crate::peer::FEATURE_CONTEXT_PROPOSALS_V1)
+            })
+    }
+
+    /// Returns `true` when the paired remote host advertises `remote_steer_v1` and grants
+    /// `allow_steer` (`WO-211B`).
+    pub fn remote_supports_steer(
+        &self,
+        host_id: &str,
+        shared_workspace_id: Option<&str>,
+    ) -> bool {
+        self.remote_capabilities_for(host_id, shared_workspace_id)
+            .is_some_and(|c| {
+                c.capabilities.allow_steer
+                    && c.features
+                        .iter()
+                        .any(|f| f == crate::peer::FEATURE_REMOTE_STEER_V1)
+            })
+    }
+
+    /// Applies an authoritative remote pinned output list into `self.pinned_outputs` under the
+    /// host-scoped `remote::<host_id>::<thread_id>` key (`WO-211B`).
+    pub fn apply_remote_pinned_outputs_updated(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        pinned_outputs: Vec<ThreadPinnedOutput>,
+    ) {
+        let key = Self::remote_draft_key(host_id, thread_id);
+        self.apply_thread_pinned_outputs_updated(key, pinned_outputs);
+    }
+
+    /// Optimistically inserts or updates a pinned AI output under an explicit store key (local
+    /// `thread_id` or host-scoped `remote::<host_id>::<thread_id>`, `WO-211B`).
+    pub fn pin_thread_output_for_key(
+        &mut self,
+        key: String,
+        mut output: ThreadPinnedOutput,
+    ) -> Vec<ThreadPinnedOutput> {
+        output.preview_text = extract_pinned_output_preview(&output.preview_text);
+        let entry = self.pinned_outputs.entry(key).or_default();
+        if let Some(existing) = entry.iter_mut().find(|p| p.item_id == output.item_id) {
+            *existing = output;
+        } else {
+            entry.push(output);
+        }
+        entry.sort_by(|a, b| {
+            a.item_seq
+                .cmp(&b.item_seq)
+                .then_with(|| a.pinned_at_ms.cmp(&b.pinned_at_ms))
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
+        let snapshot = entry.clone();
+        self.bump_transcript_revision();
+        snapshot
+    }
+
     /// Returns `true` when `item_id` in `thread_id` is currently pinned as a reading bookmark (`WO-190`).
     pub fn is_thread_output_pinned(&self, thread_id: &str, item_id: &str) -> bool {
         self.pinned_outputs_for(thread_id)
@@ -10999,9 +11201,26 @@ impl WorkbenchStore {
     }
 
     /// O(1) (O(log N) map lookup) resolution of a loaded transcript item's monotonic `item_seq`
-    /// without scanning the transcript (`WO-190`).
+    /// without scanning the transcript (`WO-190`, `WO-211B` P2-04).
     pub fn item_seq_for_loaded_index(&self, thread: &ThreadSummary, raw_index: usize) -> Option<i64> {
         let item = thread.transcript.get(raw_index)?;
+        if let Some(ref remote) = self.active_remote_thread
+            && (std::ptr::eq(&remote.thread, thread) || remote.summary.thread_id == thread.id)
+        {
+            if remote.transcript_item_seqs.len() == remote.thread.transcript.len() {
+                if let Some(&seq) = remote.transcript_item_seqs.get(raw_index)
+                    && seq < crate::peer::remote_view::PROVISIONAL_REMOTE_ITEM_SEQ_BASE
+                {
+                    return Some(seq);
+                }
+            } else if let Some(seq) = remote.items_by_seq.iter().find_map(|(&seq, entry)| {
+                (seq < crate::peer::remote_view::PROVISIONAL_REMOTE_ITEM_SEQ_BASE
+                    && entry.item.id() == item.id())
+                .then_some(seq)
+            }) {
+                return Some(seq);
+            }
+        }
         if self.active_thread_id.as_deref() == Some(thread.id.as_str())
             && let Some(&seq) = self.active_thread_item_seqs.get(item.id())
         {

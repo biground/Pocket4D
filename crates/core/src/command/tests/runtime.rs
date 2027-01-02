@@ -2513,6 +2513,7 @@ rl.on('line', (line) => {{
             annotations: Vec::new(),
             images: vec![valid_att],
             files: Vec::new(),
+            steer: false,
             draft_key: "remote::peer-host-b::remote-thr-1".into(),
             draft_version: 1,
             submission_id: "sub-runtime-img-1".into(),

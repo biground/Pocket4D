@@ -830,6 +830,7 @@ fn wo192_agy_native_run_schedule_duration_exempts_watchdog_until_grace_expires()
         agy_current_modes: HashMap::new(),
         agy_pending_mode_restore: HashMap::new(),
         agy_pending_recycle_threads: HashMap::new(),
+        pending_remote_acp_steer_replies: HashMap::new(),
         active_agy_turns: HashMap::from([(
             child.id.clone(),
             ActiveAgyTurn {
@@ -944,6 +945,10 @@ fn wo192_agy_native_run_schedule_duration_exempts_watchdog_until_grace_expires()
         remote_views: RemoteHostViewManager::new(),
         active_remote_stream: None,
         remote_stream_gen: 0,
+        remote_ext_op_seq: Arc::new(AtomicU64::new(0)),
+        remote_proposals_latest_seq: 0,
+        remote_pins_latest_seq: 0,
+        capabilities_refresh_epoch: HashMap::new(),
         remote_index_subscriptions: HashMap::new(),
         remote_index_sub_gen: 0,
         remote_watch_subscribers: HashMap::new(),

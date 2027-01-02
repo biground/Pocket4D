@@ -22,10 +22,12 @@ use super::relay_client::{
 };
 use super::remote_view::RemoteResyncReason;
 use super::rpc::{
-    ListRemoteThreadsParams, ListRemoteThreadsResponse, PeerPushEvent, PeerRpcError,
-    RemotePendingInteraction, RemoteResolveInteractionResponse, RemoteSharedWorkspaceInfo,
-    RemoteThreadSummary, RemoteThreadViewUpdate, SubscribeThreadViewParams,
-    SubscribeThreadViewResponse, ThreadTranscriptSnapshotParams, WatchTerminalCallbackParams,
+    FEATURE_CONTEXT_PROPOSALS_V1, FEATURE_PINNED_OUTPUTS_V1, ListRemoteThreadsParams,
+    ListRemoteThreadsResponse, PeerPushEvent, PeerRpcError, RemoteGetCapabilitiesParams,
+    RemoteListContextProposalsParams, RemoteListPinnedOutputsParams, RemotePendingInteraction,
+    RemoteResolveInteractionResponse, RemoteSharedWorkspaceInfo, RemoteThreadSummary,
+    RemoteThreadViewUpdate, SubscribeThreadViewParams, SubscribeThreadViewResponse,
+    ThreadTranscriptSnapshotParams, WatchTerminalCallbackParams,
 };
 use super::service::{
     MAX_GLOBAL_FILE_BYTES_CONCURRENCY, PeerRpcBackend, PeerRpcClient, PeerRpcServer,
@@ -825,6 +827,28 @@ pub enum RemoteViewStreamSignal {
         interaction_id: String,
         result: Result<RemoteResolveInteractionResponse, PeerRpcError>,
     },
+    /// Initial / reconnected remote context retention proposals fetched over the active stream
+    /// connection (`WO-207` / `WO-211B`), simultaneously opting the stream into live
+    /// `ContextProposalsUpdated` push events when the host advertises `context_proposals_v1`.
+    ContextProposalsSynced {
+        generation: u64,
+        host_id: String,
+        thread_id: String,
+        pending_proposals: Vec<crate::context::ContextProposal>,
+        supported: bool,
+        sync_seq: u64,
+    },
+    /// Initial / reconnected remote pinned output bookmarks fetched over the active stream
+    /// connection (`WO-209` / `WO-211B`), simultaneously opting the stream into live
+    /// `PinnedOutputsUpdated` push events when the host advertises `pinned_outputs_v1`.
+    PinnedOutputsSynced {
+        generation: u64,
+        host_id: String,
+        thread_id: String,
+        pinned_outputs: Vec<crate::model::ThreadPinnedOutput>,
+        supported: bool,
+        sync_seq: u64,
+    },
 }
 
 /// Handle held by `CoreWorker` to cancel the currently active remote thread view subscription.
@@ -858,7 +882,135 @@ pub(crate) fn compute_resync_after_seq(last_seen_seq: Option<i64>) -> Option<i64
     last_seen_seq.map(|seq| seq.saturating_sub(1).max(0))
 }
 
+/// Atomically allocates the next monotonic remote extension sequence number strictly above
+/// `caller_seq` (`WO-211B` P1-03 / R2-P2-01), shared between `CoreWorker` and the live stream
+/// resync task so slow stream extension resyncs capture a pre-RPC version baseline.
+pub fn alloc_atomic_remote_ext_seq(counter: &AtomicU64, caller_seq: u64) -> u64 {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let next = cur.max(caller_seq).saturating_add(1);
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 const MAX_LAGGED_RESYNC_PAGES: usize = 16;
+
+async fn sync_remote_view_stream_extensions<F>(
+    client: &PeerRpcClient,
+    generation: u64,
+    ext_seq_counter: &AtomicU64,
+    host_id: &str,
+    shared_workspace_id: Option<&str>,
+    thread_id: &str,
+    emit_signal: &F,
+) where
+    F: Fn(RemoteViewStreamSignal) + Send + Sync,
+{
+    // R2-P2-01 (`WO-211B`): Capture the sequence baseline BEFORE sending async capabilities /
+    // list RPCs so a slow resync snapshot can never clobber an independent proposal resolution,
+    // pin mutation, or live push that arrived while this resync was in flight.
+    let sync_seq = alloc_atomic_remote_ext_seq(ext_seq_counter, 0);
+    let sw_opt = shared_workspace_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let caps = client
+        .get_capabilities(&RemoteGetCapabilitiesParams {
+            shared_workspace_id: sw_opt.clone(),
+            refresh: false,
+        })
+        .await
+        .ok();
+    let supports_proposals = caps.as_ref().is_some_and(|c| {
+        c.features
+            .iter()
+            .any(|f| f == FEATURE_CONTEXT_PROPOSALS_V1)
+    });
+    let supports_pins = caps
+        .as_ref()
+        .is_some_and(|c| c.features.iter().any(|f| f == FEATURE_PINNED_OUTPUTS_V1));
+
+    if supports_proposals {
+        match client
+            .list_context_proposals(&RemoteListContextProposalsParams {
+                shared_workspace_id: sw_opt.clone(),
+                thread_id: thread_id.to_string(),
+            })
+            .await
+        {
+            Ok(resp) => emit_signal(RemoteViewStreamSignal::ContextProposalsSynced {
+                generation,
+                host_id: host_id.to_string(),
+                thread_id: thread_id.to_string(),
+                pending_proposals: resp.pending_proposals,
+                supported: true,
+                sync_seq,
+            }),
+            Err(err) if err.is_unsupported_method() || err.status_code == 403 => {
+                emit_signal(RemoteViewStreamSignal::ContextProposalsSynced {
+                    generation,
+                    host_id: host_id.to_string(),
+                    thread_id: thread_id.to_string(),
+                    pending_proposals: Vec::new(),
+                    supported: false,
+                    sync_seq,
+                });
+            }
+            Err(_) => {}
+        }
+    } else {
+        emit_signal(RemoteViewStreamSignal::ContextProposalsSynced {
+            generation,
+            host_id: host_id.to_string(),
+            thread_id: thread_id.to_string(),
+            pending_proposals: Vec::new(),
+            supported: false,
+            sync_seq,
+        });
+    }
+
+    if supports_pins {
+        match client
+            .list_pinned_outputs(&RemoteListPinnedOutputsParams {
+                shared_workspace_id: sw_opt,
+                thread_id: thread_id.to_string(),
+            })
+            .await
+        {
+            Ok(resp) => emit_signal(RemoteViewStreamSignal::PinnedOutputsSynced {
+                generation,
+                host_id: host_id.to_string(),
+                thread_id: thread_id.to_string(),
+                pinned_outputs: resp.pinned_outputs,
+                supported: true,
+                sync_seq,
+            }),
+            Err(err) if err.is_unsupported_method() || err.status_code == 403 => {
+                emit_signal(RemoteViewStreamSignal::PinnedOutputsSynced {
+                    generation,
+                    host_id: host_id.to_string(),
+                    thread_id: thread_id.to_string(),
+                    pinned_outputs: Vec::new(),
+                    supported: false,
+                    sync_seq,
+                });
+            }
+            Err(_) => {}
+        }
+    } else {
+        emit_signal(RemoteViewStreamSignal::PinnedOutputsSynced {
+            generation,
+            host_id: host_id.to_string(),
+            thread_id: thread_id.to_string(),
+            pinned_outputs: Vec::new(),
+            supported: false,
+            sync_seq,
+        });
+    }
+}
 
 /// Spawns the live remote thread view streaming task for `(target.host_id, thread_id)`:
 /// - Connects via direct-first / automatic Relay fallback (`connect_peer_with_fallback`);
@@ -870,6 +1022,7 @@ const MAX_LAGGED_RESYNC_PAGES: usize = 16;
 pub fn spawn_remote_thread_stream_task<F>(
     rt: &tokio::runtime::Handle,
     generation: u64,
+    ext_seq_counter: Arc<AtomicU64>,
     connector: PeerMtlsConnector,
     target: PeerDialTarget,
     shared_workspace_id: Option<String>,
@@ -994,11 +1147,22 @@ where
             record_seq(latest);
         }
         let mut current_sub_id = sub_resp.subscription_id;
+        let mut opened_sw_id = Some(sub_resp.thread.shared_workspace_id.clone());
         emit_signal(RemoteViewStreamSignal::Opened {
             generation,
             transport: initial_transport,
             response: sub_resp,
         });
+        sync_remote_view_stream_extensions(
+            &client,
+            generation,
+            &ext_seq_counter,
+            &host_id,
+            shared_workspace_id.as_deref().or(opened_sw_id.as_deref()),
+            &thread_id,
+            &emit_signal,
+        )
+        .await;
 
         loop {
             let mut needs_reconnect = false;
@@ -1108,6 +1272,18 @@ where
                                     reason: RemoteResyncReason::Lagged { missed_from_seq },
                                 });
                             }
+                            if caught_up && !needs_reconnect {
+                                sync_remote_view_stream_extensions(
+                                    &client,
+                                    generation,
+                                    &ext_seq_counter,
+                                    &host_id,
+                                    shared_workspace_id.as_deref().or(opened_sw_id.as_deref()),
+                                    &thread_id,
+                                    &emit_signal,
+                                )
+                                .await;
+                            }
                             if !caught_up && !needs_reconnect {
                                 // Exceeded multi-page catch-up budget: reconnect cleanly so no gap
                                 // or stale lagged flag can remain.
@@ -1158,6 +1334,7 @@ where
                                         record_seq(latest);
                                     }
                                     current_sub_id = resp.subscription_id;
+                                    opened_sw_id = Some(resp.thread.shared_workspace_id.clone());
                                     client = reconn.client;
                                     emit_signal(RemoteViewStreamSignal::Resynced {
                                         generation,
@@ -1170,6 +1347,18 @@ where
                                         snapshot: resp.snapshot,
                                         reason: RemoteResyncReason::Reconnected,
                                     });
+                                    sync_remote_view_stream_extensions(
+                                        &client,
+                                        generation,
+                                        &ext_seq_counter,
+                                        &host_id,
+                                        shared_workspace_id
+                                            .as_deref()
+                                            .or(opened_sw_id.as_deref()),
+                                        &thread_id,
+                                        &emit_signal,
+                                    )
+                                    .await;
                                     reconnected = true;
                                     break;
                                 }

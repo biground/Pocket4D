@@ -119,6 +119,24 @@ impl WorkbenchShell {
                         workbench_core::peer::service::DEFAULT_VIEW_SUBSCRIPTION_CAPACITY,
                     ),
                 });
+            } else if !is_revoked {
+                let view_gen = Some(remote.view_generation);
+                let proposals_seq = self.next_remote_ext_request_seq();
+                let _ = self.try_dispatch_core_command(UiCommand::LoadRemoteContextProposals {
+                    host_id: remote.host_id.clone(),
+                    thread_id: remote.summary.thread_id.clone(),
+                    shared_workspace_id: Some(remote.shared_workspace_id.clone()),
+                    view_generation: view_gen,
+                    request_seq: proposals_seq,
+                });
+                let pins_seq = self.next_remote_ext_request_seq();
+                let _ = self.try_dispatch_core_command(UiCommand::LoadRemotePinnedOutputs {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    view_generation: view_gen,
+                    request_seq: pins_seq,
+                });
             }
         }
         cx.notify();
@@ -384,6 +402,11 @@ impl WorkbenchShell {
                 self.remote_sync.mark_finished(&host_id);
             }
             self.load_remote_scheduled_tasks_if_supported(&host_id);
+            let _ = self.try_dispatch_core_command(UiCommand::LoadRemoteCapabilities {
+                host_id,
+                shared_workspace_id: None,
+                refresh: true,
+            });
         }
         cx.notify();
     }
@@ -592,6 +615,7 @@ impl WorkbenchShell {
             shared_workspace_id.clone(),
             workspace_name,
         );
+        self.clear_remote_mention_failed_dirs();
         self.question_inputs.clear();
         self.question_textareas.clear();
         self.reset_transcript_for_thread_switch(None, window, cx);
@@ -602,6 +626,7 @@ impl WorkbenchShell {
             self.dispatch_core_command(UiCommand::LoadRemoteCapabilities {
                 host_id,
                 shared_workspace_id: Some(shared_workspace_id),
+                refresh: false,
             });
         }
         self.composer_textarea
@@ -791,6 +816,29 @@ impl WorkbenchShell {
         let pin_prefix = format!("remote:{peer_id}:");
         self.remote_synced_pinned_keys
             .retain(|k| !k.starts_with(&pin_prefix));
+        let remote_draft_prefix = format!("remote::{peer_id}::");
+        self.remote_context_proposals
+            .retain(|k, _| !k.starts_with(&remote_draft_prefix));
+        self.remote_pinned_outputs_supported
+            .retain(|k, _| !k.starts_with(&remote_draft_prefix));
+        self.pending_remote_pin_ops
+            .retain(|op| !op.remote_key.starts_with(&remote_draft_prefix));
+        if was_viewing {
+            self.remote_pins_authoritative.clear();
+        }
+        self.proposal_trays
+            .retain(|k, _| !k.starts_with(&remote_draft_prefix));
+        self.remote_mention_loading_dirs
+            .retain(|(h, _, _)| h != peer_id);
+        self.remote_mention_failed_dirs
+            .retain(|(h, _, _)| h != peer_id);
+        if self
+            .remote_mention_last_query
+            .as_ref()
+            .is_some_and(|(h, _, _)| h == peer_id)
+        {
+            self.remote_mention_last_query = None;
+        }
         self.right_files.clear_remote_for_host(peer_id);
         self.peer_host_groups.remove_remote_host(peer_id);
         let collapse_prefix =

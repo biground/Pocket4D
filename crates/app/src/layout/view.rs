@@ -3879,15 +3879,41 @@ impl Render for WorkbenchShell {
         cx.set_global(self.build_composer_long_session_state());
         cx.set_global(self.build_composer_thread_timers_state());
         let ctx_facts_state = self.build_composer_context_facts_state();
-        let active_tray_visible = ctx_facts_state.is_visible(self.store.is_remote_composer_target());
-        let active_tray = ctx_facts_state
-            .thread_id
-            .as_deref()
-            .and_then(|tid| self.proposal_trays.get(tid).cloned())
-            .unwrap_or_default();
+        let (active_tray_visible, active_tray_inspector, active_tray) =
+            if let Some(remote) = self.store.active_remote_thread.as_ref() {
+                let remote_key = remote.draft_key();
+                let pending_proposals = self
+                    .remote_context_proposals
+                    .get(&remote_key)
+                    .cloned()
+                    .unwrap_or_default();
+                let tray = self
+                    .proposal_trays
+                    .get(&remote_key)
+                    .cloned()
+                    .unwrap_or_default();
+                let visible = !pending_proposals.is_empty() || tray.superseded_notice.is_some();
+                let inspector = workbench_core::command::ThreadContextInspectorSnapshot {
+                    thread_id: remote.summary.thread_id.clone(),
+                    workspace_id: remote.shared_workspace_id.clone(),
+                    harness: remote.summary.harness,
+                    pending_proposals,
+                    context_proposal_tool_ready: true,
+                    ..Default::default()
+                };
+                (visible, inspector, tray)
+            } else {
+                let visible = ctx_facts_state.is_visible(self.store.is_remote_composer_target());
+                let tray = ctx_facts_state
+                    .thread_id
+                    .as_deref()
+                    .and_then(|tid| self.proposal_trays.get(tid).cloned())
+                    .unwrap_or_default();
+                (visible, ctx_facts_state.inspector.clone(), tray)
+            };
         cx.set_global(crate::thread::context_proposals::ActiveThreadProposalTrayGlobal {
             visible: active_tray_visible,
-            inspector: ctx_facts_state.inspector.clone(),
+            inspector: active_tray_inspector,
             tray: active_tray,
             key_input: self.proposal_edit_key_input.clone(),
             content_textarea: self.proposal_edit_content_textarea.clone(),
@@ -3977,7 +4003,8 @@ impl Render for WorkbenchShell {
             .hovered_inline_skill
             .clone()
             .filter(|_| {
-                !slash_overlay_open
+                !self.store.is_remote_composer_target()
+                    && !slash_overlay_open
                     && !mention_overlay_open
                     && self.composer_menu.is_none()
                     && !self.palette.open
@@ -4226,19 +4253,27 @@ impl Render for WorkbenchShell {
         let open_composer_menu = self.composer_menu;
         if self.expanded_composer.open && self.expanded_composer.mode.shows_preview() {
             let expanded_text = self.expanded_composer.textarea.read(cx).value().to_string();
-            let expanded_tokens = self
-                .store
-                .draft_inline_tokens_for(active_draft_key_for_send.as_deref())
-                .to_vec();
-            let known_skills: std::collections::BTreeSet<String> = self
-                .slash_discovered_skills
-                .iter()
-                .map(|s| s.name.to_ascii_lowercase())
-                .collect();
+            let is_remote_target = self.store.is_remote_composer_target();
+            let expanded_tokens = if is_remote_target {
+                Vec::new()
+            } else {
+                self.store
+                    .draft_inline_tokens_for(active_draft_key_for_send.as_deref())
+                    .to_vec()
+            };
+            let known_skills: std::collections::BTreeSet<String> = if is_remote_target {
+                std::collections::BTreeSet::new()
+            } else {
+                self.slash_discovered_skills
+                    .iter()
+                    .map(|s| s.name.to_ascii_lowercase())
+                    .collect()
+            };
             self.expanded_composer.sync_preview(
                 &expanded_text,
                 &expanded_tokens,
                 &known_skills,
+                is_remote_target,
                 &theme,
                 cx,
             );
@@ -4387,6 +4422,40 @@ impl Render for WorkbenchShell {
 
         // Refresh O(1) prompt anchor cache before taking shared store borrows (`WO-174`).
         self.refresh_cached_prompt_anchors();
+
+        // Pre-fetch thumbnails for the currently previewed Prompt Navigator card BEFORE borrowing
+        // `&self.store` / rendering child elements so `render_free_preview_card` NEVER calls
+        // `shell_entity.update(cx, ...)` re-entrantly during `WorkbenchShell::render` (`WO-211B` P1-5).
+        let prompt_nav_preview_thumbs: Vec<Option<std::sync::Arc<gpui::Image>>> =
+            if self.prompt_nav.is_open()
+                && let Some(preview_ix) = self.prompt_nav.preview_anchor_idx
+                && let Some(anchor) = self.cached_prompt_anchors.anchors().get(preview_ix)
+                && let Some(raw_ix) = self
+                    .cached_prompt_anchors
+                    .anchor_raw_indices()
+                    .get(preview_ix)
+                    .copied()
+                    .flatten()
+            {
+                let preview_images: Vec<workbench_core::model::ImageAttachment> = self
+                    .store
+                    .active_display_thread()
+                    .and_then(|t| t.transcript.get(raw_ix))
+                    .filter(|item| item.id() == anchor.item_id)
+                    .and_then(|item| match item {
+                        workbench_core::model::TranscriptItem::UserMessage { images, .. } => {
+                            Some(images.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                preview_images
+                    .iter()
+                    .map(|att| self.ensure_thread_thumbnail(att))
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
         // Borrow store & shell caches directly without per-frame cloning (`V4-01`).
         let default_new_thread_harness =
@@ -4749,6 +4818,7 @@ impl Render for WorkbenchShell {
                     active_prompt_anchor_index,
                     prompt_nav,
                     prompt_nav_search_input,
+                    prompt_nav_preview_thumbs: &prompt_nav_preview_thumbs,
                     find_bar_state: &self.find_bar,
                     find_bar_input: &self.find_bar_input,
                     find_bar_right_inset_px:
@@ -4759,6 +4829,13 @@ impl Render for WorkbenchShell {
                             prompt_anchors.len(),
                         ),
                     pinned_capsule_state: &self.pinned_capsule,
+                    transcript_loading_thread_id: self
+                        .local_transcript_loading_thread_id
+                        .as_deref(),
+                    transcript_load_error: self
+                        .local_transcript_load_error
+                        .as_ref()
+                        .map(|(tid, msg)| (tid.as_str(), msg.as_str())),
                     main_content_resizing_side,
                     shell: weak_shell.clone(),
                 },
@@ -5201,18 +5278,21 @@ impl Render for WorkbenchShell {
                 ))
             })
             // Floating inline Skill inspector card (non-focus-stealing, unclipped by composer, `WO-173`)
-            .when_some(inline_skill_hover_card, |root, hovered| {
-                let resolved = self
-                    .slash_discovered_skills
-                    .iter()
-                    .find(|s| s.name.eq_ignore_ascii_case(&hovered.skill_name));
-                let ws_root = store
-                    .active_thread_workspace()
-                    .map(|w| w.path.as_str());
-                root.child(crate::composer::slash::render_inline_skill_hover_card(
-                    &theme, &hovered, resolved, ws_root, vw, vh,
-                ))
-            })
+            .when_some(
+                inline_skill_hover_card.filter(|_| !store.is_remote_composer_target()),
+                |root, hovered| {
+                    let resolved = self
+                        .slash_discovered_skills
+                        .iter()
+                        .find(|s| s.name.eq_ignore_ascii_case(&hovered.skill_name));
+                    let ws_root = store
+                        .active_thread_workspace()
+                        .map(|w| w.path.as_str());
+                    root.child(crate::composer::slash::render_inline_skill_hover_card(
+                        &theme, &hovered, resolved, ws_root, vw, vh,
+                    ))
+                },
+            )
             // Root-level Codex-minimal adaptive scheduled-task create/edit modal (`WO-224`)
             .when_some(scheduled_task_modal, |root, modal_state| {
                 root.child(crate::sidebar::render_scheduled_task_modal(

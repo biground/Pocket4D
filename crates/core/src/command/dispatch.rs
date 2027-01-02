@@ -48,6 +48,54 @@ impl CoreWorker {
         );
     }
 
+    pub(super) fn has_steerable_active_turn(&self, thread_id: &str, harness: HarnessKind) -> bool {
+        match harness {
+            HarnessKind::Codex => {
+                let role_has_factory = self
+                    .try_codex_role_for_thread(thread_id)
+                    .ok()
+                    .is_some_and(|role| self.has_codex_factory_for_role(role));
+                role_has_factory
+                    && self
+                        .active_turns
+                        .get(thread_id)
+                        .is_some_and(|active| !active.turn_id.trim().is_empty())
+                    && !self.interrupting_turns.contains_key(thread_id)
+                    && !self.compacting_threads.contains(thread_id)
+            }
+            HarnessKind::Pi => {
+                self.pi_factory.is_some()
+                    && self.active_pi_turns.contains_key(thread_id)
+                    && self.pi_clients.contains_key(thread_id)
+            }
+            other if other.is_acp() => {
+                self.acp_factory_for(other).is_some()
+                    && self.active_agy_turns.contains_key(thread_id)
+                    && (self.active_agy_turns.get(thread_id).is_some_and(|t| {
+                        t.deferred_steers.is_some() || !t.unfinished_frames.is_empty()
+                    }) || (self.agy_clients.contains_key(thread_id)
+                        && self.agy_session_ids.contains_key(thread_id)))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn has_active_or_launching_turn(
+        &self,
+        thread_id: &str,
+        harness: HarnessKind,
+    ) -> bool {
+        match harness {
+            HarnessKind::Codex => {
+                self.active_turns.contains_key(thread_id)
+                    || self.pending_turn_launches.has_pending(thread_id)
+            }
+            HarnessKind::Pi => self.active_pi_turns.contains_key(thread_id),
+            other if other.is_acp() => self.active_agy_turns.contains_key(thread_id),
+            _ => false,
+        }
+    }
+
     pub(super) fn enqueue_and_dispatch_prompt_with_images(
         &mut self,
         submitted_thread: ThreadSummary,
@@ -58,6 +106,32 @@ impl CoreWorker {
         prediction: Option<PredictionRequest>,
         now: i64,
     ) {
+        let _ = self.enqueue_and_dispatch_prompt_with_images_and_policy(
+            submitted_thread,
+            harness_prompt,
+            images,
+            model_id,
+            thinking_level,
+            prediction,
+            PromptSteerPolicy::Auto,
+            &mut None,
+            now,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn enqueue_and_dispatch_prompt_with_images_and_policy(
+        &mut self,
+        submitted_thread: ThreadSummary,
+        harness_prompt: String,
+        images: Vec<ImageAttachment>,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        prediction: Option<PredictionRequest>,
+        steer_policy: PromptSteerPolicy,
+        pending_steer_reply: &mut Option<PendingRemoteSteerReply>,
+        now: i64,
+    ) -> (bool, Option<String>) {
         let effective_harness = submitted_thread.harness;
         // WO-160: Context envelope assembly, pinned facts, handoff Band 0, and relay excerpts
         // are deferred strictly to each engine's final send point (never consumed prematurely here).
@@ -78,7 +152,7 @@ impl CoreWorker {
                         true,
                         now,
                     );
-                    return;
+                    return (false, Some(reason));
                 }
             };
             if self.has_codex_factory_for_role(codex_role) {
@@ -93,7 +167,7 @@ impl CoreWorker {
                 };
                 match self.codex_lifecycle.enqueue_prompt(queued_prompt) {
                     PromptEnqueueAction::DispatchNow(prompt) => {
-                        self.dispatch_codex_prompt(
+                        return self.dispatch_codex_prompt_with_policy(
                             &prompt.thread,
                             &prompt.content,
                             prompt.images,
@@ -101,6 +175,8 @@ impl CoreWorker {
                             prompt.thinking_level,
                             prompt.submitted_at,
                             prompt.prediction,
+                            steer_policy,
+                            pending_steer_reply,
                         );
                     }
                     PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
@@ -128,7 +204,7 @@ impl CoreWorker {
                         );
                     }
                 }
-                return;
+                return (false, Some("Codex 空闲进程正在回收中，暂无法插话".to_string()));
             }
             if codex_role == CodexClientRole::ReadOnlyReview {
                 let reason =
@@ -141,7 +217,7 @@ impl CoreWorker {
                     true,
                     now,
                 );
-                return;
+                return (false, Some(reason.to_string()));
             }
         } else if effective_harness == HarnessKind::Pi && self.pi_factory.is_some() {
             let queued_prompt = QueuedPiPrompt {
@@ -160,7 +236,7 @@ impl CoreWorker {
                 .enqueue_prompt(queued_prompt);
             match enqueue_action {
                 PromptEnqueueAction::DispatchNow(prompt) => {
-                    self.dispatch_pi_prompt(
+                    return self.dispatch_pi_prompt_with_policy(
                         &prompt.thread,
                         &prompt.content,
                         prompt.images,
@@ -168,6 +244,7 @@ impl CoreWorker {
                         prompt.thinking_level,
                         prompt.submitted_at,
                         prompt.prediction,
+                        steer_policy,
                     );
                 }
                 PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
@@ -211,6 +288,8 @@ impl CoreWorker {
                     model_id: effective_model_id,
                     thinking_level: effective_thinking_level,
                     submitted_at: Instant::now(),
+                    steer_policy,
+                    pending_remote_reply: None,
                 };
                 let enqueue_action = self
                     .agy_lifecycles
@@ -219,7 +298,7 @@ impl CoreWorker {
                     .enqueue_prompt(queued_prompt);
                 match enqueue_action {
                     PromptEnqueueAction::DispatchNow(prompt) => {
-                        self.dispatch_agy_prompt(
+                        return self.dispatch_agy_prompt_with_policy(
                             &prompt.thread,
                             &prompt.content,
                             prompt.images,
@@ -227,6 +306,8 @@ impl CoreWorker {
                             prompt.thinking_level,
                             prompt.submitted_at,
                             prompt.prediction,
+                            steer_policy,
+                            pending_steer_reply,
                         );
                     }
                     PromptEnqueueAction::QueuedDuringReclaim { queue_len } => {
@@ -261,6 +342,7 @@ impl CoreWorker {
                 }
             }
         }
+        (false, None)
     }
 
     pub(super) fn settle_thread_pending_interactions(
@@ -506,6 +588,47 @@ impl CoreWorker {
         images_already_verified_on_disk: bool,
         now: i64,
     ) -> bool {
+        self.handle_submit_prompt_inner_with_options(
+            op,
+            workspace_id,
+            thread_id,
+            content,
+            harness,
+            model_id,
+            thinking_level,
+            origin,
+            references,
+            annotations,
+            images,
+            request_next_prompts,
+            images_already_verified_on_disk,
+            PromptSteerPolicy::Auto,
+            &mut None,
+            now,
+        )
+        .submitted
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_submit_prompt_inner_with_options(
+        &mut self,
+        op: &str,
+        workspace_id: String,
+        thread_id: Option<String>,
+        content: String,
+        harness: HarnessKind,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        origin: SubmitOrigin,
+        references: Vec<ThreadReference>,
+        annotations: Vec<crate::model::DraftAnnotation>,
+        images: Vec<ImageAttachment>,
+        request_next_prompts: bool,
+        images_already_verified_on_disk: bool,
+        steer_policy: PromptSteerPolicy,
+        pending_steer_reply: &mut Option<PendingRemoteSteerReply>,
+        now: i64,
+    ) -> SubmitPromptOutcome {
         // B2: Drain any staged new-thread Codex / AGY permission at entry so pre-flight validation
         // failures, DB errors, or non-user submissions never leave stale elevated permissions.
         let staged_codex_permission = if thread_id.is_none() && harness == HarnessKind::Codex {
@@ -540,7 +663,7 @@ impl CoreWorker {
                 operation: op.to_string(),
                 message: "已归档会话仅支持查看，请先取消归档再继续对话".to_string(),
             });
-            return false;
+            return SubmitPromptOutcome::default();
         }
 
         // V3-14 + P2-R2-01 (WO-211A): Pre-flight validation when image attachments are present —
@@ -560,7 +683,7 @@ impl CoreWorker {
                     operation: op.to_string(),
                     message: reason,
                 });
-                return false;
+                return SubmitPromptOutcome::default();
             }
             let existing_meta = thread_id
                 .as_deref()
@@ -644,7 +767,7 @@ impl CoreWorker {
                     operation: op.to_string(),
                     message: err.message,
                 });
-                return false;
+                return SubmitPromptOutcome::default();
             }
         }
 
@@ -683,7 +806,7 @@ impl CoreWorker {
                 operation: op.to_string(),
                 message: reason,
             });
-            return false;
+            return SubmitPromptOutcome::default();
         }
         match self.db.submit_prompt_with_attachments(
             &workspace_id,
@@ -764,23 +887,29 @@ impl CoreWorker {
                     created_new_thread,
                     origin,
                 });
-                self.enqueue_and_dispatch_prompt_with_images(
+                let (steered, steer_error) = self.enqueue_and_dispatch_prompt_with_images_and_policy(
                     submitted_thread,
                     harness_prompt,
                     images,
                     model_id,
                     thinking_level,
                     prediction,
+                    steer_policy,
+                    pending_steer_reply,
                     now,
                 );
-                true
+                SubmitPromptOutcome {
+                    submitted: true,
+                    steered,
+                    steer_error,
+                }
             }
             Err(err) => {
                 self.emit(CoreEvent::Error {
                     operation: op.to_string(),
                     message: err.to_string(),
                 });
-                false
+                SubmitPromptOutcome::default()
             }
         }
     }
@@ -2160,12 +2289,37 @@ impl CoreWorker {
             UiCommand::SelectThread {
                 thread_id,
                 tail_limit,
-            } => self.handle_select_thread_command(thread_id, None, tail_limit, now),
+            } => {
+                let target_tid = thread_id.clone();
+                match self.handle_select_thread_command(thread_id, None, tail_limit, now) {
+                    Ok(ev) => Ok(ev),
+                    Err(message) => {
+                        self.emit(CoreEvent::Error {
+                            operation: format!("SelectThread({target_tid})"),
+                            message,
+                        });
+                        Ok(None)
+                    }
+                }
+            }
             UiCommand::SelectThreadAtSeq {
                 thread_id,
                 target_seq,
                 tail_limit,
-            } => self.handle_select_thread_command(thread_id, Some(target_seq), tail_limit, now),
+            } => {
+                let target_tid = thread_id.clone();
+                match self.handle_select_thread_command(thread_id, Some(target_seq), tail_limit, now)
+                {
+                    Ok(ev) => Ok(ev),
+                    Err(message) => {
+                        self.emit(CoreEvent::Error {
+                            operation: format!("SelectThreadAtSeq({target_tid})"),
+                            message,
+                        });
+                        Ok(None)
+                    }
+                }
+            }
             UiCommand::SearchThreads {
                 query,
                 inbox_only,
@@ -3073,8 +3227,9 @@ impl CoreWorker {
             UiCommand::LoadRemoteCapabilities {
                 host_id,
                 shared_workspace_id,
+                refresh,
             } => {
-                self.dispatch_load_remote_capabilities(&host_id, shared_workspace_id);
+                self.dispatch_load_remote_capabilities(&host_id, shared_workspace_id, refresh);
                 Ok(None)
             }
             UiCommand::UpdateRemoteThreadConfig {
@@ -3139,11 +3294,13 @@ impl CoreWorker {
                 host_id,
                 shared_workspace_id,
                 relative_path,
+                source,
             } => {
                 self.dispatch_load_remote_workspace_dir(
                     &host_id,
                     &shared_workspace_id,
                     relative_path,
+                    source,
                 );
                 Ok(None)
             }
@@ -3177,6 +3334,7 @@ impl CoreWorker {
                 shared_workspace_id,
                 content,
                 references,
+                steer,
                 draft_key,
                 draft_version,
                 submission_id,
@@ -3190,6 +3348,7 @@ impl CoreWorker {
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    steer,
                     draft_key,
                     draft_version,
                     submission_id,
@@ -3203,6 +3362,7 @@ impl CoreWorker {
                 content,
                 references,
                 annotations,
+                steer,
                 draft_key,
                 draft_version,
                 submission_id,
@@ -3216,6 +3376,7 @@ impl CoreWorker {
                     annotations,
                     Vec::new(),
                     Vec::new(),
+                    steer,
                     draft_key,
                     draft_version,
                     submission_id,
@@ -3231,6 +3392,7 @@ impl CoreWorker {
                 annotations,
                 images,
                 files,
+                steer,
                 draft_key,
                 draft_version,
                 submission_id,
@@ -3244,9 +3406,84 @@ impl CoreWorker {
                     annotations,
                     images,
                     files,
+                    steer,
                     draft_key,
                     draft_version,
                     submission_id,
+                );
+                Ok(None)
+            }
+            UiCommand::LoadRemoteContextProposals {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                view_generation,
+                request_seq,
+            } => {
+                self.dispatch_load_remote_context_proposals(
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                    view_generation,
+                    request_seq,
+                );
+                Ok(None)
+            }
+            UiCommand::ResolveRemoteContextProposal {
+                operation_id,
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                proposal_id,
+                decision,
+                view_generation,
+                request_seq,
+            } => {
+                self.dispatch_resolve_remote_context_proposal(
+                    operation_id,
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                    &proposal_id,
+                    decision,
+                    view_generation,
+                    request_seq,
+                );
+                Ok(None)
+            }
+            UiCommand::LoadRemotePinnedOutputs {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                view_generation,
+                request_seq,
+            } => {
+                self.dispatch_load_remote_pinned_outputs(
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                    view_generation,
+                    request_seq,
+                );
+                Ok(None)
+            }
+            UiCommand::SetRemotePinnedOutput {
+                operation_id,
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                action,
+                view_generation,
+                request_seq,
+            } => {
+                self.dispatch_set_remote_pinned_output(
+                    operation_id,
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                    action,
+                    view_generation,
+                    request_seq,
                 );
                 Ok(None)
             }
@@ -4468,6 +4705,7 @@ impl CoreWorker {
         self.flush_agy_thought_block(thread_id, now);
         self.flush_agy_text_block(thread_id, now);
         let active_agy_turn = self.active_agy_turns.remove(thread_id);
+        self.clear_pending_remote_acp_steer_replies(thread_id);
         self.advance_agy_wake_baseline(thread_id);
         if let Some(tracker) = self.agy_background_trackers.get_mut(thread_id) {
             tracker.clear_pending_idle_confirm();

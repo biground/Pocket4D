@@ -2234,10 +2234,11 @@ impl WorkbenchShell {
                     && self.core_handle.is_some()
                     && !WorkbenchStore::is_optimistic_thread_id(&next_id)
                 {
-                    self.dispatch_core_command(UiCommand::SelectThread {
-                        thread_id: next_id,
-                        tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                    });
+                    let _ = self.dispatch_select_thread_command(
+                        next_id,
+                        None,
+                        DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                    );
                 } else {
                     self.ensure_question_inputs_for_active_thread(window, cx);
                 }
@@ -2372,10 +2373,11 @@ impl WorkbenchShell {
         self.question_textareas.clear();
         self.reset_transcript_for_thread_switch(None, window, cx);
         if self.core_handle.is_some() {
-            self.dispatch_core_command(UiCommand::SelectThread {
+            let _ = self.dispatch_select_thread_command(
                 thread_id,
-                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-            });
+                None,
+                DEFAULT_TRANSCRIPT_PAGE_SIZE,
+            );
         } else {
             self.ensure_question_inputs_for_active_thread(window, cx);
         }
@@ -3280,14 +3282,17 @@ impl WorkbenchShell {
                 self.pending_newer_history_thread = None;
                 self.question_inputs.clear();
                 self.question_textareas.clear();
+                self.local_transcript_load_error = None;
+                self.local_transcript_loading_thread_id = None;
                 let focused_id = self.store.focused_interaction_id.clone();
                 self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
                 if self.core_handle.is_some() {
                     if !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
-                        self.dispatch_core_command(UiCommand::SelectThread {
-                            thread_id: thread_id.clone(),
-                            tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                        });
+                        self.dispatch_select_thread_command(
+                            thread_id.clone(),
+                            None,
+                            DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                        );
                     }
                 } else {
                     self.ensure_question_inputs_for_active_thread(window, cx);
@@ -3437,14 +3442,17 @@ impl WorkbenchShell {
                 self.pending_newer_history_thread = None;
                 self.question_inputs.clear();
                 self.question_textareas.clear();
+                self.local_transcript_load_error = None;
+                self.local_transcript_loading_thread_id = None;
                 let focused_id = self.store.focused_interaction_id.clone();
                 self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
                 if self.core_handle.is_some() {
                     if !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
-                        self.dispatch_core_command(UiCommand::SelectThread {
-                            thread_id: thread_id.clone(),
-                            tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                        });
+                        self.dispatch_select_thread_command(
+                            thread_id.clone(),
+                            None,
+                            DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                        );
                     }
                 } else {
                     self.ensure_question_inputs_for_active_thread(window, cx);
@@ -3459,6 +3467,25 @@ impl WorkbenchShell {
             self.on_session_tab_opened_key(&local_key, cx);
             cx.notify();
         }
+    }
+
+    /// Retries loading the currently selected local thread's transcript after a `SelectThread`
+    /// error (`WO-211B` P2-05).
+    pub fn retry_select_active_thread(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.active_remote_thread.is_some() {
+            return;
+        }
+        let Some(thread_id) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        if WorkbenchStore::is_optimistic_thread_id(&thread_id) {
+            return;
+        }
+        self.local_transcript_load_error = None;
+        if self.core_handle.is_some() {
+            self.dispatch_select_thread_command(thread_id, None, DEFAULT_TRANSCRIPT_PAGE_SIZE);
+        }
+        cx.notify();
     }
 
     /// Switches to `thread_id` and scrolls/highlights the matched transcript message (`V3-16`).
@@ -3518,11 +3545,11 @@ impl WorkbenchShell {
             self.reset_transcript_for_thread_switch(None, window, cx);
             if self.core_handle.is_some() {
                 if !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
-                    self.dispatch_core_command(UiCommand::SelectThreadAtSeq {
-                        thread_id: thread_id.clone(),
-                        target_seq: hit.item_seq,
-                        tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                    });
+                    let _ = self.dispatch_select_thread_command(
+                        thread_id.clone(),
+                        Some(hit.item_seq),
+                        DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                    );
                 }
             } else {
                 self.ensure_question_inputs_for_active_thread(window, cx);
@@ -3692,18 +3719,11 @@ impl WorkbenchShell {
                 self.reset_transcript_for_thread_switch(None, window, cx);
                 if self.core_handle.is_some() {
                     if !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
-                        if let Some(seq) = item_seq.filter(|&s| s > 0) {
-                            self.dispatch_core_command(UiCommand::SelectThreadAtSeq {
-                                thread_id,
-                                target_seq: seq,
-                                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                            });
-                        } else {
-                            self.dispatch_core_command(UiCommand::SelectThread {
-                                thread_id,
-                                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                            });
-                        }
+                        let _ = self.dispatch_select_thread_command(
+                            thread_id,
+                            item_seq.filter(|&s| s > 0),
+                            DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                        );
                     }
                 } else {
                     self.ensure_question_inputs_for_active_thread(window, cx);
@@ -4163,18 +4183,11 @@ impl WorkbenchShell {
 
         self.reset_transcript_for_thread_switch(None, window, cx);
         if self.core_handle.is_some() {
-            if let Some(seq) = fork_item_seq.filter(|&s| s > 0) {
-                self.dispatch_core_command(UiCommand::SelectThreadAtSeq {
-                    thread_id: source_thread_id,
-                    target_seq: seq,
-                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                });
-            } else {
-                self.dispatch_core_command(UiCommand::SelectThread {
-                    thread_id: source_thread_id,
-                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                });
-            }
+            let _ = self.dispatch_select_thread_command(
+                source_thread_id,
+                fork_item_seq.filter(|&s| s > 0),
+                DEFAULT_TRANSCRIPT_PAGE_SIZE,
+            );
         } else {
             if let Some(seq) = fork_item_seq.filter(|&s| s > 0) {
                 let target_idx = (seq as usize).saturating_sub(1);
@@ -4684,6 +4697,13 @@ impl PendingLibraryAssetJump {
     pub fn should_clear_on_rejected_operation(&self, operation: &str) -> bool {
         if operation == "LoadTranscriptUntilSeq" {
             return self.host_id.is_none();
+        }
+        if let Some(tid) = operation
+            .strip_prefix("SelectThread(")
+            .or_else(|| operation.strip_prefix("SelectThreadAtSeq("))
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            return self.matches_local(tid.trim());
         }
         if operation == "OpenRemoteThread" {
             return self.host_id.is_some();

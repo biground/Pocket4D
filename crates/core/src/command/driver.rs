@@ -172,6 +172,7 @@ impl CoreWorker {
 
         self.poll_codex_interrupts(now);
         self.poll_timed_out_codex_compactions(now);
+        self.prune_expired_remote_acp_steer_replies();
         self.tick_agy_background_and_wake_observers(now);
         self.check_quota_recovery_banners(now);
         self.drain_all_pending_watches(now);
@@ -578,6 +579,8 @@ impl CoreWorker {
                 effective_model,
                 effective_thinking,
                 submitted_at,
+                steer_policy,
+                pending_remote_reply,
                 result,
             } => {
                 // B4: Never let an in-flight `turn/steer` reply resurrect or mutate a turn
@@ -590,6 +593,11 @@ impl CoreWorker {
                 match result {
                     Ok(steered) => {
                         if turn_cancelled || !self.active_turns.contains_key(&thread.id) {
+                            if let Some(reply) = pending_remote_reply {
+                                reply.reply_steer_failed(
+                                    "Codex 活跃回合已结束或已取消，插话未生效",
+                                );
+                            }
                             return;
                         }
                         self.record_child_turn_activity(&thread.id);
@@ -609,8 +617,20 @@ impl CoreWorker {
                             "Codex 正在处理插话指令…".to_string(),
                             now,
                         );
+                        if let Some(reply) = pending_remote_reply {
+                            let latest_seq = self
+                                .db
+                                .load_transcript_tail(&thread.id, 1)
+                                .ok()
+                                .and_then(|p| p.latest_seq);
+                            reply.reply_steered(latest_seq);
+                        }
                     }
                     Err(err) if is_codex_steer_fallback_error(&err) => {
+                        let reason = clean_diagnostic(&err.message);
+                        if let Some(reply) = pending_remote_reply {
+                            reply.reply_steer_failed(reason.clone());
+                        }
                         if turn_cancelled {
                             let _ = self.db.append_journal_event(
                                 Some(&thread.id),
@@ -618,11 +638,29 @@ impl CoreWorker {
                                 &serde_json::json!({
                                     "native_session_id": native_tid,
                                     "expected_turn_id": expected_turn_id,
-                                    "reason": clean_diagnostic(&err.message),
+                                    "reason": reason,
                                 })
                                 .to_string(),
                                 now,
                             );
+                            return;
+                        }
+                        // WO-211B (R2-P1-01): Explicit `RequireSteer` MUST NEVER degrade into
+                        // queueing a deferred prompt or launching a fresh Codex turn when async
+                        // `turn/steer` fails (`no active turn` / `expectedTurnId` / `activeTurnNotSteerable`).
+                        if steer_policy == PromptSteerPolicy::RequireSteer {
+                            let _ = self.db.append_journal_event(
+                                Some(&thread.id),
+                                "codex.turn.steer_rejected_require_steer",
+                                &serde_json::json!({
+                                    "native_session_id": native_tid,
+                                    "expected_turn_id": expected_turn_id,
+                                    "reason": reason,
+                                })
+                                .to_string(),
+                                now,
+                            );
+                            self.handle_codex_steer_error(&thread, err, now);
                             return;
                         }
                         let _ = self.db.append_journal_event(
@@ -631,7 +669,7 @@ impl CoreWorker {
                             &serde_json::json!({
                                 "native_session_id": native_tid,
                                 "expected_turn_id": expected_turn_id,
-                                "reason": clean_diagnostic(&err.message),
+                                "reason": reason,
                             })
                             .to_string(),
                             now,
@@ -668,12 +706,26 @@ impl CoreWorker {
                         }
                     }
                     Err(err) => {
+                        if let Some(reply) = pending_remote_reply {
+                            let diag = clean_diagnostic(&err.message);
+                            if is_codex_steer_timeout_unconfirmed_error(&err) {
+                                reply.reply_steer_timeout_unconfirmed(format!(
+                                    "Codex 插话请求已派发但等待确认超时，远端可能已受理，请核对远端对话后再决定是否重试（{diag}）"
+                                ));
+                            } else {
+                                reply.reply_steer_failed(diag);
+                            }
+                        }
                         if self.active_turns.contains_key(&thread.id)
                             && !is_transport_disconnect_error(&err)
                         {
                             self.handle_codex_steer_error(&thread, err, now);
                         } else if turn_cancelled && !is_transport_disconnect_error(&err) {
                             return;
+                        } else if steer_policy == PromptSteerPolicy::RequireSteer
+                            && !is_transport_disconnect_error(&err)
+                        {
+                            self.handle_codex_steer_error(&thread, err, now);
                         } else {
                             self.handle_codex_dispatch_error(
                                 &thread,
@@ -781,6 +833,7 @@ impl CoreWorker {
                 draft_key,
                 draft_version,
                 submission_id,
+                thread_send_attempted,
                 result,
             } => match result {
                 Ok(_) => {
@@ -803,6 +856,8 @@ impl CoreWorker {
                 }
                 Err(err) => {
                     let is_transport_error = err.code == "transport" || err.status_code == 503;
+                    let is_unconfirmed_timeout =
+                        is_unconfirmed_remote_prompt_timeout_error(&err, thread_send_attempted);
                     self.emit(CoreEvent::RemotePromptFailed {
                         host_id,
                         thread_id,
@@ -810,6 +865,7 @@ impl CoreWorker {
                         submission_id,
                         message: err.to_string(),
                         is_transport_error,
+                        is_unconfirmed_timeout,
                     });
                 }
             },
@@ -893,17 +949,34 @@ impl CoreWorker {
                     });
                 }
             },
-            WorkerAsyncResult::RemoteCapabilitiesLoaded { host_id, result } => match result {
-                Ok(resp) => {
-                    self.emit(CoreEvent::RemoteCapabilitiesLoaded(resp));
+            WorkerAsyncResult::RemoteCapabilitiesLoaded {
+                host_id,
+                refresh_epoch,
+                result,
+            } => {
+                let current_epoch = self
+                    .capabilities_refresh_epoch
+                    .get(&host_id)
+                    .copied()
+                    .unwrap_or(0);
+                if refresh_epoch < current_epoch {
+                    return;
                 }
-                Err(err) => {
-                    self.emit(CoreEvent::Error {
-                        operation: format!("LoadRemoteCapabilities({host_id})"),
-                        message: err.to_string(),
-                    });
+                match result {
+                    Ok(resp) => {
+                        self.emit(CoreEvent::RemoteCapabilitiesLoaded {
+                            capabilities: resp,
+                            refresh_epoch,
+                        });
+                    }
+                    Err(err) => {
+                        self.emit(CoreEvent::Error {
+                            operation: format!("LoadRemoteCapabilities({host_id})"),
+                            message: err.to_string(),
+                        });
+                    }
                 }
-            },
+            }
             WorkerAsyncResult::RemoteThreadConfigUpdated {
                 host_id,
                 thread_id,
@@ -979,6 +1052,8 @@ impl CoreWorker {
             WorkerAsyncResult::RemoteWorkspaceDirLoaded {
                 host_id,
                 shared_workspace_id,
+                relative_path,
+                source,
                 result,
             } => match result {
                 Ok(resp) => {
@@ -987,11 +1062,15 @@ impl CoreWorker {
                         shared_workspace_id: resp.shared_workspace_id,
                         relative_path: resp.relative_path,
                         entries: resp.entries,
+                        source,
                     });
                 }
                 Err(err) => {
-                    self.emit(CoreEvent::Error {
-                        operation: format!("LoadRemoteWorkspaceDir({host_id}/{shared_workspace_id})"),
+                    self.emit(CoreEvent::RemoteWorkspaceDirFailed {
+                        host_id,
+                        shared_workspace_id,
+                        relative_path,
+                        source,
                         message: err.to_string(),
                     });
                 }
@@ -1272,6 +1351,205 @@ impl CoreWorker {
                     });
                 }
             },
+            WorkerAsyncResult::RemoteContextProposalsLoaded {
+                host_id,
+                thread_id,
+                view_generation,
+                request_seq,
+                result,
+            } => {
+                if !self.remote_view_generation_matches(&host_id, &thread_id, view_generation) {
+                    return;
+                }
+                if request_seq < self.remote_proposals_latest_seq {
+                    return;
+                }
+                self.remote_proposals_latest_seq =
+                    self.remote_proposals_latest_seq.max(request_seq);
+                match result {
+                    Ok((pending_proposals, supported)) => {
+                        self.emit(CoreEvent::RemoteContextProposalsLoaded {
+                            host_id,
+                            thread_id,
+                            pending_proposals,
+                            supported,
+                            view_generation,
+                            request_seq,
+                        });
+                    }
+                    Err(err) if err.is_unsupported_method() || err.status_code == 403 => {
+                        self.emit(CoreEvent::RemoteContextProposalsLoaded {
+                            host_id,
+                            thread_id,
+                            pending_proposals: Vec::new(),
+                            supported: false,
+                            view_generation,
+                            request_seq,
+                        });
+                    }
+                    Err(_) => {
+                        // Graceful silent empty state for best-effort proposal refresh on offline/legacy hosts.
+                        self.emit(CoreEvent::RemoteContextProposalsLoaded {
+                            host_id,
+                            thread_id,
+                            pending_proposals: Vec::new(),
+                            supported: false,
+                            view_generation,
+                            request_seq,
+                        });
+                    }
+                }
+            }
+            WorkerAsyncResult::RemoteContextProposalResolved {
+                operation_id,
+                host_id,
+                thread_id,
+                proposal_id,
+                view_generation,
+                request_seq,
+                result,
+            } => {
+                if !self.remote_view_generation_matches(&host_id, &thread_id, view_generation) {
+                    return;
+                }
+                match result {
+                    Ok(resp) => {
+                        self.remote_proposals_latest_seq =
+                            self.remote_proposals_latest_seq.max(request_seq);
+                        self.emit(CoreEvent::RemoteContextProposalResolved {
+                            operation_id,
+                            host_id: resp.host_id,
+                            thread_id: resp.thread_id,
+                            proposal_id: resp.proposal_id,
+                            ok: true,
+                            already_resolved: resp.already_resolved,
+                            pending_proposals: resp.pending_proposals,
+                            error_message: None,
+                            view_generation,
+                            request_seq,
+                        });
+                    }
+                    Err(err) if err.is_unsupported_method() => {
+                        self.emit(CoreEvent::RemoteContextProposalResolved {
+                            operation_id,
+                            host_id: host_id.clone(),
+                            thread_id,
+                            proposal_id,
+                            ok: false,
+                            already_resolved: false,
+                            pending_proposals: Vec::new(),
+                            error_message: Some(
+                                "远端主机版本较旧，暂不支持远端审批上下文记忆提议".to_string(),
+                            ),
+                            view_generation,
+                            request_seq,
+                        });
+                        self.emit(CoreEvent::RemoteRpcUnsupported {
+                            host_id,
+                            method: METHOD_RESOLVE_CONTEXT_PROPOSAL.to_string(),
+                            message: "远端主机版本较旧，暂不支持远端审批上下文记忆提议".to_string(),
+                        });
+                    }
+                    Err(err) => {
+                        self.emit(CoreEvent::RemoteContextProposalResolved {
+                            operation_id,
+                            host_id,
+                            thread_id,
+                            proposal_id,
+                            ok: false,
+                            already_resolved: false,
+                            pending_proposals: Vec::new(),
+                            error_message: Some(err.to_string()),
+                            view_generation,
+                            request_seq,
+                        });
+                    }
+                }
+            }
+            WorkerAsyncResult::RemotePinnedOutputsLoaded {
+                host_id,
+                thread_id,
+                view_generation,
+                request_seq,
+                result,
+            } => {
+                if !self.remote_view_generation_matches(&host_id, &thread_id, view_generation) {
+                    return;
+                }
+                if request_seq < self.remote_pins_latest_seq {
+                    return;
+                }
+                self.remote_pins_latest_seq = self.remote_pins_latest_seq.max(request_seq);
+                match result {
+                    Ok((pinned_outputs, supported)) => {
+                        self.emit(CoreEvent::RemotePinnedOutputsLoaded {
+                            host_id,
+                            thread_id,
+                            pinned_outputs,
+                            supported,
+                            view_generation,
+                            request_seq,
+                        });
+                    }
+                    Err(_) => {
+                        self.emit(CoreEvent::RemotePinnedOutputsLoaded {
+                            host_id,
+                            thread_id,
+                            pinned_outputs: Vec::new(),
+                            supported: false,
+                            view_generation,
+                            request_seq,
+                        });
+                    }
+                }
+            }
+            WorkerAsyncResult::RemotePinnedOutputUpdated {
+                operation_id,
+                host_id,
+                thread_id,
+                view_generation,
+                request_seq,
+                result,
+            } => {
+                if !self.remote_view_generation_matches(&host_id, &thread_id, view_generation) {
+                    return;
+                }
+                match result {
+                    Ok(resp) => {
+                        self.remote_pins_latest_seq = self.remote_pins_latest_seq.max(request_seq);
+                        self.emit(CoreEvent::RemotePinnedOutputsUpdated {
+                            operation_id: Some(operation_id),
+                            host_id: resp.host_id,
+                            thread_id: resp.thread_id,
+                            pinned_outputs: resp.pinned_outputs,
+                            view_generation,
+                            request_seq,
+                        });
+                    }
+                    Err(err) if err.is_unsupported_method() => {
+                        self.emit(CoreEvent::RemotePinnedOutputFailed {
+                            operation_id,
+                            host_id,
+                            thread_id,
+                            message: "远端主机版本较旧，暂不支持远端消息置顶书签".to_string(),
+                            unsupported: true,
+                            view_generation,
+                            request_seq,
+                        });
+                    }
+                    Err(err) => {
+                        self.emit(CoreEvent::RemotePinnedOutputFailed {
+                            operation_id,
+                            host_id,
+                            thread_id,
+                            message: err.to_string(),
+                            unsupported: false,
+                            view_generation,
+                            request_seq,
+                        });
+                    }
+                }
+            }
             WorkerAsyncResult::RemoteDelegateStartFinished {
                 local_delegation_id,
                 target_host_id,
@@ -1332,8 +1610,12 @@ impl CoreWorker {
             } => {
                 self.finish_peer_invite_redeemed(request_id, invite, result, now);
             }
-            WorkerAsyncResult::PeerHostProbed { host_id, result } => {
-                self.finish_peer_host_probed(host_id, result);
+            WorkerAsyncResult::PeerHostProbed {
+                host_id,
+                capabilities_refresh_epoch,
+                result,
+            } => {
+                self.finish_peer_host_probed(host_id, capabilities_refresh_epoch, result);
             }
             WorkerAsyncResult::PeerRelayStateChanged(state) => {
                 self.peer_shared.set_relay_state(state.clone());
@@ -1923,6 +2205,7 @@ pub(super) fn run_worker_loop(
         agy_pending_mode_restore: HashMap::new(),
         agy_pending_recycle_threads: HashMap::new(),
         active_agy_turns: HashMap::new(),
+        pending_remote_acp_steer_replies: HashMap::new(),
         agy_inflight_tools_by_wire_id: HashMap::new(),
         agy_aborted_prompt_ids: HashMap::new(),
         pending_agy_interactions: HashMap::new(),
@@ -1995,6 +2278,10 @@ pub(super) fn run_worker_loop(
         remote_views: RemoteHostViewManager::new(),
         active_remote_stream: None,
         remote_stream_gen: 0,
+        remote_ext_op_seq: Arc::new(AtomicU64::new(0)),
+        remote_proposals_latest_seq: 0,
+        remote_pins_latest_seq: 0,
+        capabilities_refresh_epoch: HashMap::new(),
         remote_index_subscriptions: HashMap::new(),
         remote_index_sub_gen: 0,
         remote_watch_subscribers: HashMap::new(),

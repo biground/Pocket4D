@@ -567,7 +567,9 @@ fn wo162_desktop_p4dpair2_e2e_consume_persist_transport_and_online_probe_with_li
                     assert_eq!(ev_inv.as_deref(), Some(invite_id.as_str()));
                     saw_finished = Some(outcome);
                 }
-                CoreEvent::RemoteCapabilitiesLoaded(caps) if caps.host_id == host_a_id => {
+                CoreEvent::RemoteCapabilitiesLoaded {
+                    capabilities: caps, ..
+                } if caps.host_id == host_a_id => {
                     saw_caps = Some(caps);
                 }
                 CoreEvent::RemoteHostThreadsLoaded(page) if page.host_id == host_a_id => {
@@ -690,7 +692,9 @@ fn wo162_desktop_p4dpair2_online_probe_succeeds_without_list_threads_permission(
     while Instant::now() < deadline && !(saw_caps && saw_online) {
         if let Some(seq) = host_b.recv_event_timeout(Duration::from_millis(80)) {
             match seq.event {
-                CoreEvent::RemoteCapabilitiesLoaded(c) if c.host_id == host_a_id => {
+                CoreEvent::RemoteCapabilitiesLoaded {
+                    capabilities: c, ..
+                } if c.host_id == host_a_id => {
                     assert!(!c.capabilities.allow_list_threads);
                     assert!(c.capabilities.allow_read_files);
                     saw_caps = true;

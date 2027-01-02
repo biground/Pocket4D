@@ -94,8 +94,8 @@ pub use remote_view::{
 pub use rpc::{
     FEATURE_ATTACHMENT_UPLOAD_V1, FEATURE_CONTEXT_PROPOSALS_V1, FEATURE_CREATION_INTENT_V1,
     FEATURE_DELEGATION_ROUTES_V1, FEATURE_FILE_BYTES_V1, FEATURE_LIVE_CATALOG_REFRESH_V1,
-    FEATURE_PINNED_OUTPUTS_V1, FEATURE_REMOTE_PERMISSION_MODE_V1, FEATURE_THREAD_INDEX_EVENTS_V1,
-    FEATURE_THREAD_INDEX_V1, FEATURE_THREAD_REFERENCES_V1,
+    FEATURE_PINNED_OUTPUTS_V1, FEATURE_REMOTE_PERMISSION_MODE_V1, FEATURE_REMOTE_STEER_V1,
+    FEATURE_THREAD_INDEX_EVENTS_V1, FEATURE_THREAD_INDEX_V1, FEATURE_THREAD_REFERENCES_V1,
     GetThreadPathParams, GetThreadPathResponse, ListRemoteThreadsParams, ListRemoteThreadsResponse,
     ListSharedWorkspacesResponse, ListThreadIndexParams, ListThreadIndexResponse,
     MAX_PEER_RPC_FRAME_BYTES, MAX_REMOTE_THREAD_INDEX_RESPONSE_BYTES, METHOD_ARCHIVE_THREAD,
@@ -158,8 +158,10 @@ pub use runtime::{
     RemoteIndexWatchSignal, RemoteViewStreamSignal, classify_endpoint_transport,
     connect_peer_endpoints, connect_peer_with_fallback, connect_peer_with_fallback_with_token,
     relay_token_for_target_url, send_watch_terminal_callback,
-    spawn_remote_thread_index_watch_task, spawn_remote_thread_stream_task,
+    alloc_atomic_remote_ext_seq, spawn_remote_thread_index_watch_task,
+    spawn_remote_thread_stream_task,
 };
+pub(crate) use service::DEFAULT_RPC_CALL_TIMEOUT;
 pub use service::{
     PeerInviteRedeemError, PeerRpcBackend, PeerRpcClient, PeerRpcServer, PeerRpcServerMetrics,
     accept_and_serve_stream, handle_pair_enrollment_stream, redeem_peer_invite_over_stream,

@@ -4262,7 +4262,9 @@ mod tests {
                 archived_at_ms: None,
                 active_watch_count: 0,
             },
+            view_generation: 1,
             items_by_seq: Default::default(),
+            transcript_item_seqs: Vec::new(),
             thread: ThreadSummary {
                 id: "rthr-99".into(),
                 workspace_id: "sws-remote-repo".into(),

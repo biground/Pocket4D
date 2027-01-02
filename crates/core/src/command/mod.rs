@@ -123,7 +123,7 @@ use crate::model::{
 use crate::theme::ToolCategory;
 pub use crate::peer::{
     FEATURE_CONTEXT_PROPOSALS_V1, FEATURE_PINNED_OUTPUTS_V1, FEATURE_REMOTE_PERMISSION_MODE_V1,
-    FEATURE_THREAD_REFERENCES_V1,
+    FEATURE_REMOTE_STEER_V1, FEATURE_THREAD_REFERENCES_V1,
 };
 use crate::peer::{
     AcpLiveDiscoverySpec, ActiveRemoteIndexSubHandle, ActiveRemoteStreamHandle,
@@ -178,7 +178,7 @@ use crate::peer::{
     WatchTerminalCallbackParams, audit_remote_json_value_for_method, connect_peer_with_fallback,
     consume_peer_pairing_code_into_db, discover_local_interface_tailnet_ips, normalize_sha256_hex,
     read_scoped_file_chunk, send_watch_terminal_callback, spawn_remote_thread_index_watch_task,
-    spawn_remote_thread_stream_task, validate_opaque_remote_id,
+    alloc_atomic_remote_ext_seq, spawn_remote_thread_stream_task, validate_opaque_remote_id,
     validate_remote_send_file_attachments_for_workspace, validate_remote_send_image_attachments,
 };
 use crate::peer::rpc::{
@@ -1606,6 +1606,147 @@ struct ActiveCodexTurn {
     confirmed_file_changes: Vec<UnifiedDiffFile>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum PromptSteerPolicy {
+    /// Default local/delegation behavior: steer in place when a running turn is active,
+    /// otherwise start a new turn.
+    #[default]
+    Auto,
+    /// Explicit remote steer (`req.steer == true`): only steer an active running turn;
+    /// never fall back to starting a fresh turn when no running turn exists.
+    RequireSteer,
+    /// Remote normal send without `allow_steer` permission: never auto-steer a running turn.
+    ForbidSteer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct SubmitPromptOutcome {
+    pub submitted: bool,
+    pub steered: bool,
+    pub steer_error: Option<String>,
+}
+
+/// Maximum host-side wait budget for explicit remote `RequireSteer` RPCs, strictly below
+/// `peer::DEFAULT_RPC_CALL_TIMEOUT` (15s) so undispatched delayed ACP steers settle with
+/// `409 steer_failed`, while already-dispatched slow Codex `turn/steer` or in-flight ACP steers
+/// settle cleanly with `504 steer_timeout_unconfirmed` before the remote Peer RPC times out
+/// (`WO-211B` R4-P1-03 / R5-P1-03).
+pub(super) const REMOTE_REQUIRE_STEER_TIMEOUT: Duration = Duration::from_secs(12);
+
+const _: () = assert!(
+    REMOTE_REQUIRE_STEER_TIMEOUT.as_secs() < crate::peer::DEFAULT_RPC_CALL_TIMEOUT.as_secs()
+);
+
+/// Holds an unsettled remote `METHOD_THREAD_SEND` (`req.steer == true`) control reply channel
+/// across asynchronous Codex `turn/steer` or deferred/in-flight ACP steer handoffs without
+/// blocking `CoreWorker` (`WO-211B` R2-P1-02 / R4-P1-01 / R4-P1-03 / R5-P1-03). Dropping without
+/// explicitly replying fails closed with `409 steer_failed` so remote clients recover their draft
+/// instead of hanging or losing input.
+pub(super) struct PendingRemoteSteerReply {
+    reply_tx: Option<ControlOneshotSender<Result<ControlResponse, ControlError>>>,
+    host_id: String,
+    thread_id: String,
+    harness_code: &'static str,
+    deadline: Instant,
+}
+
+impl PendingRemoteSteerReply {
+    pub(super) fn new(
+        reply_tx: ControlOneshotSender<Result<ControlResponse, ControlError>>,
+        host_id: String,
+        thread_id: String,
+        harness: HarnessKind,
+    ) -> Self {
+        Self {
+            reply_tx: Some(reply_tx),
+            host_id,
+            thread_id,
+            harness_code: harness.code(),
+            deadline: Instant::now() + REMOTE_REQUIRE_STEER_TIMEOUT,
+        }
+    }
+
+    pub fn is_caller_gone(&self) -> bool {
+        self.reply_tx
+            .as_ref()
+            .is_none_or(ControlOneshotSender::is_closed)
+    }
+
+    pub fn is_expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    pub fn remaining_budget(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_for_test(&mut self) {
+        self.deadline = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
+    }
+
+    pub(super) fn disarm(mut self) {
+        let _ = self.reply_tx.take();
+    }
+
+    pub(super) fn disarm_in_place(&mut self) {
+        let _ = self.reply_tx.take();
+    }
+
+    pub(super) fn reply_steered(mut self, latest_seq: Option<i64>) {
+        if let Some(tx) = self.reply_tx.take() {
+            let _ = tx.send(Ok(ControlResponse::PeerRpcResult(
+                PeerRpcControlReply::ok(serde_json::json!({
+                    "ok": true,
+                    "host_id": self.host_id,
+                    "thread_id": self.thread_id,
+                    "harness": self.harness_code,
+                    "latest_seq": latest_seq,
+                    "steered": true,
+                })),
+            )));
+        }
+    }
+
+    pub(super) fn reply_steer_failed(mut self, reason: impl Into<String>) {
+        if let Some(tx) = self.reply_tx.take() {
+            let _ = tx.send(Ok(ControlResponse::PeerRpcResult(
+                PeerRpcControlReply::err(409, "steer_failed", reason),
+            )));
+        }
+    }
+
+    pub(super) fn reply_steer_timeout_unconfirmed(mut self, reason: impl Into<String>) {
+        if let Some(tx) = self.reply_tx.take() {
+            let _ = tx.send(Ok(ControlResponse::PeerRpcResult(
+                PeerRpcControlReply::err(504, "steer_timeout_unconfirmed", reason),
+            )));
+        }
+    }
+
+    pub(super) fn into_raw_sender(
+        mut self,
+    ) -> Option<ControlOneshotSender<Result<ControlResponse, ControlError>>> {
+        self.reply_tx.take()
+    }
+}
+
+impl Drop for PendingRemoteSteerReply {
+    fn drop(&mut self) {
+        if let Some(tx) = self.reply_tx.take() {
+            let _ = tx.send(Ok(ControlResponse::PeerRpcResult(
+                PeerRpcControlReply::err(
+                    409,
+                    "steer_failed",
+                    "steer aborted: active turn ended, stopped, or host session disconnected",
+                ),
+            )));
+        }
+    }
+}
+
 struct QueuedCodexPrompt {
     thread: ThreadSummary,
     prediction: Option<PredictionRequest>,
@@ -1750,6 +1891,8 @@ struct QueuedAgyPrompt {
     model_id: Option<String>,
     thinking_level: Option<ThinkingLevel>,
     submitted_at: Instant,
+    steer_policy: PromptSteerPolicy,
+    pending_remote_reply: Option<PendingRemoteSteerReply>,
 }
 
 struct AgyReclaimTeardownOutcome {
@@ -1966,7 +2109,7 @@ enum WorkerAsyncResult {
         launch: PendingTurnLaunch,
         result: Result<TurnStartResult, HarnessError>,
     },
-    /// Completed in-progress `turn/steer` attempt (`WO-088`, `C-02`).
+    /// Completed in-progress `turn/steer` attempt (`WO-088`, `C-02`, `WO-211B` R2-P1-01/R2-P1-02).
     CodexTurnSteered {
         thread: ThreadSummary,
         native_tid: String,
@@ -1976,6 +2119,8 @@ enum WorkerAsyncResult {
         effective_model: Option<String>,
         effective_thinking: Option<ThinkingLevel>,
         submitted_at: Instant,
+        steer_policy: PromptSteerPolicy,
+        pending_remote_reply: Option<PendingRemoteSteerReply>,
         result: Result<TurnSteerResult, HarnessError>,
     },
     /// Completed background Phase-3 end-of-review workspace fingerprint (`WO-160`, `R3-P1-05`).
@@ -2009,6 +2154,7 @@ enum WorkerAsyncResult {
         draft_key: String,
         draft_version: u64,
         submission_id: String,
+        thread_send_attempted: bool,
         result: Result<serde_json::Value, PeerRpcError>,
     },
     /// Completed UI-initiated remote `create_thread` RPC (`WO-119C-1`, `WO-211A`).
@@ -2032,9 +2178,10 @@ enum WorkerAsyncResult {
         thread_id: String,
         result: Result<serde_json::Value, PeerRpcError>,
     },
-    /// Completed UI-initiated remote `get_capabilities` RPC (`WO-119C-1`).
+    /// Completed UI-initiated remote `get_capabilities` RPC (`WO-119C-1`, `WO-211B` R2-P2-04).
     RemoteCapabilitiesLoaded {
         host_id: String,
+        refresh_epoch: u64,
         result: Result<RemoteCapabilitiesResponse, PeerRpcError>,
     },
     /// Completed UI-initiated remote `update_thread_config` RPC (`WO-119C-1`).
@@ -2051,10 +2198,12 @@ enum WorkerAsyncResult {
         is_newer: bool,
         result: Result<crate::model::TranscriptPage, PeerRpcError>,
     },
-    /// Completed UI-initiated remote `list_dir` RPC (`WO-119C-2`).
+    /// Completed UI-initiated remote `list_dir` RPC (`WO-119C-2`, `WO-211B` P1-05).
     RemoteWorkspaceDirLoaded {
         host_id: String,
         shared_workspace_id: String,
+        relative_path: String,
+        source: RemoteWorkspaceDirSource,
         result: Result<RemoteListDirResponse, PeerRpcError>,
     },
     /// Completed UI-initiated remote `read_file` RPC (`WO-119C-2`).
@@ -2120,6 +2269,41 @@ enum WorkerAsyncResult {
         task_id: String,
         result: Result<RemoteToggleScheduledTaskResponse, PeerRpcError>,
     },
+    /// Completed UI-initiated remote `list_context_proposals` RPC (`WO-207`, `WO-211B`).
+    RemoteContextProposalsLoaded {
+        host_id: String,
+        thread_id: String,
+        view_generation: Option<u64>,
+        request_seq: u64,
+        result: Result<(Vec<crate::context::ContextProposal>, bool), PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `resolve_context_proposal` RPC (`WO-207`, `WO-211B`).
+    RemoteContextProposalResolved {
+        operation_id: String,
+        host_id: String,
+        thread_id: String,
+        proposal_id: String,
+        view_generation: Option<u64>,
+        request_seq: u64,
+        result: Result<RemoteResolveContextProposalResponse, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `list_pinned_outputs` RPC (`WO-209`, `WO-211B`).
+    RemotePinnedOutputsLoaded {
+        host_id: String,
+        thread_id: String,
+        view_generation: Option<u64>,
+        request_seq: u64,
+        result: Result<(Vec<crate::model::ThreadPinnedOutput>, bool), PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `set_pinned_output` RPC (`WO-209`, `WO-211B`).
+    RemotePinnedOutputUpdated {
+        operation_id: String,
+        host_id: String,
+        thread_id: String,
+        view_generation: Option<u64>,
+        request_seq: u64,
+        result: Result<RemotePinnedOutputsResponse, PeerRpcError>,
+    },
     /// Completed remote delegation `delegate_start` RPC initiated by a local tool call (`M6-04`).
     RemoteDelegateStartFinished {
         local_delegation_id: String,
@@ -2160,6 +2344,7 @@ enum WorkerAsyncResult {
     /// Completed background everyday mTLS reachability & capability probe (`WO-162`).
     PeerHostProbed {
         host_id: String,
+        capabilities_refresh_epoch: u64,
         result: Result<PeerHostProbeSuccess, PeerRpcError>,
     },
     /// Host-side Relay `/register` daemon state transition (`M7-03`).
@@ -2374,6 +2559,10 @@ struct CoreWorker {
     /// cleanly recycled once idle before being reused (`P1-R12-01..03`, `P1-R13-02..04`).
     agy_pending_recycle_threads: HashMap<String, AgyPendingRecycleState>,
     active_agy_turns: HashMap<String, ActiveAgyTurn>,
+    /// Unsettled remote `METHOD_THREAD_SEND` (`steer: true`) replies for dispatched ACP
+    /// `session/prompt` requests keyed by `(local_thread_id, acp_request_id)`, settled only upon
+    /// real ACP acceptance evidence or explicit error/cancel/disconnect (`WO-211B` R4-P1-01).
+    pending_remote_acp_steer_replies: HashMap<(String, i64), PendingRemoteSteerReply>,
     // Running cards outlive a prompt. Completed tools and plan snapshots stay turn-local.
     agy_inflight_tools_by_wire_id: HashMap<String, HashMap<String, ActiveAgyToolState>>,
     agy_aborted_prompt_ids: HashMap<String, HashSet<i64>>,
@@ -2471,6 +2660,15 @@ struct CoreWorker {
     active_remote_stream: Option<ActiveRemoteStreamHandle>,
     /// Monotonic generation token guarding against stale signals from closed remote streams.
     remote_stream_gen: u64,
+    /// Monotonic sequence counter ordering independent remote view extension RPCs & live pushes (`WO-211B` P1-03 / R2-P2-01).
+    remote_ext_op_seq: Arc<AtomicU64>,
+    /// Highest applied sequence for remote context proposals in the active remote stream (`WO-211B` P1-03).
+    remote_proposals_latest_seq: u64,
+    /// Highest applied sequence for remote pinned outputs in the active remote stream (`WO-211B` P1-03).
+    remote_pins_latest_seq: u64,
+    /// Per-host monotonic capability refresh epoch so stale pre-refresh workspace capability
+    /// receipts are dropped (`WO-211B` R2-P2-04).
+    capabilities_refresh_epoch: HashMap<String, u64>,
     /// Per-host background `subscribe_thread_index` watchers for real-time workspace/thread push sync (`WO-181`).
     remote_index_subscriptions: HashMap<String, ActiveRemoteIndexSubHandle>,
     /// Monotonic generation token for per-host `remote_index_subscriptions` (`WO-181`).
@@ -2965,6 +3163,33 @@ fn is_transport_disconnect_error(err: &HarnessError) -> bool {
         || msg.contains("codex stdio closed")
         || msg.contains("codex stdio client is shut down")
         || msg.contains("failed to enqueue rpc request")
+}
+
+/// Returns `true` when Codex `turn/steer` timed out locally AFTER enqueueing the JSON-RPC
+/// request to Codex stdio (acceptance cannot be ruled out -> `504 steer_timeout_unconfirmed`),
+/// strictly excluding JSON-RPC rejections (`rpc_code.is_some()`), pre-send serialization, and
+/// writer-channel enqueue failures (`WO-211B` R5-P1-03).
+pub(super) fn is_codex_steer_timeout_unconfirmed_error(err: &HarnessError) -> bool {
+    if err.rpc_code.is_some() {
+        return false;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    !lower.contains("failed to enqueue")
+        && !lower.contains("serialize rpc request failed")
+        && (lower.contains("timed out")
+            || lower.contains("timeout")
+            || err.message.contains("超时"))
+}
+
+/// Returns `true` when a failed remote `thread_send` RPC represents an unconfirmed post-dispatch
+/// timeout (`504` / `steer_timeout_unconfirmed` / post-dispatch `rpc_timeout`) rather than a
+/// confirmed rejection (`409 steer_failed` / `403` / `501` / pre-send failure, `WO-211B` R5-P1-03).
+pub(super) fn is_unconfirmed_remote_prompt_timeout_error(
+    err: &PeerRpcError,
+    thread_send_attempted: bool,
+) -> bool {
+    err.code == "steer_timeout_unconfirmed"
+        || (thread_send_attempted && (err.status_code == 504 || err.code == "rpc_timeout"))
 }
 
 /// Returns `true` when an error occurred after handing a prompt / WatchWake to the native Harness

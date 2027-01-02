@@ -1030,6 +1030,116 @@ impl OptimisticRollbackPayload {
             && self.saved_draft_files.is_empty()
             && self.saved_confirmed_slash.is_none()
     }
+
+    /// Converts one or more queued remote messages into a lossless manual-only recovery payload
+    /// when a queued remote send/steer times out without confirmation (`WO-211B` R5-P1-03).
+    pub(super) fn from_queued_messages(
+        draft_key: String,
+        mut items: Vec<QueuedMessage>,
+    ) -> Self {
+        if items.len() == 1 {
+            let item = items.pop().expect("single queued item");
+            return Self {
+                temp_thread_id: String::new(),
+                saved_workspace_id: String::new(),
+                remote_draft_key: Some(draft_key),
+                saved_draft_text: item.text,
+                saved_draft_inline_tokens: item.inline_tokens,
+                saved_draft_references: item.references,
+                saved_draft_annotations: item.annotations,
+                saved_draft_images: item.images,
+                saved_draft_files: item.files,
+                saved_confirmed_slash: item.confirmed_slash,
+            };
+        }
+        let mut saved_draft_text = String::new();
+        let mut saved_draft_inline_tokens = Vec::new();
+        let mut saved_draft_references: Vec<ThreadReference> = Vec::new();
+        let mut saved_draft_annotations = Vec::new();
+        let mut saved_draft_images = Vec::new();
+        let mut saved_draft_files: Vec<FilePathAttachment> = Vec::new();
+        for item in items {
+            let composed = match item.confirmed_slash {
+                Some(ref chip) => {
+                    let harness = match chip.kind {
+                        ConfirmedSlashKind::HarnessCommand { harness } => harness,
+                        _ => HarnessKind::Agy,
+                    };
+                    chip.compose_submit_text_for_harness(harness, &item.text)
+                }
+                None => item.text.clone(),
+            };
+            let piece_text = composed.trim();
+            if !piece_text.is_empty() {
+                if !saved_draft_text.is_empty() {
+                    saved_draft_text.push_str("\n\n");
+                }
+                let base_offset = saved_draft_text.len();
+                saved_draft_text.push_str(piece_text);
+                let trimmed_item_text = item.text.trim();
+                if !trimmed_item_text.is_empty() && piece_text.ends_with(trimmed_item_text) {
+                    let leading_trim = item.text.len() - item.text.trim_start().len();
+                    let body_prefix_len = piece_text.len() - trimmed_item_text.len();
+                    if let Some(delta) = base_offset.checked_add(body_prefix_len) {
+                        for mut tok in item.inline_tokens {
+                            let (Some(rel_start), Some(rel_end)) = (
+                                tok.start.checked_sub(leading_trim),
+                                tok.end.checked_sub(leading_trim),
+                            ) else {
+                                continue;
+                            };
+                            let (Some(new_start), Some(new_end)) = (
+                                delta.checked_add(rel_start),
+                                delta.checked_add(rel_end),
+                            ) else {
+                                continue;
+                            };
+                            if new_start < new_end
+                                && new_end <= saved_draft_text.len()
+                                && saved_draft_text.is_char_boundary(new_start)
+                                && saved_draft_text.is_char_boundary(new_end)
+                                && &saved_draft_text[new_start..new_end] == tok.text.as_str()
+                            {
+                                tok.start = new_start;
+                                tok.end = new_end;
+                                saved_draft_inline_tokens.push(tok);
+                            }
+                        }
+                    }
+                }
+            }
+            for r in item.references {
+                if !saved_draft_references
+                    .iter()
+                    .any(|existing| existing.matches_same_thread(&r))
+                {
+                    saved_draft_references.push(r);
+                }
+            }
+            saved_draft_annotations.extend(item.annotations);
+            saved_draft_images.extend(item.images);
+            for f in item.files {
+                if !saved_draft_files
+                    .iter()
+                    .any(|existing| existing.matches_same_path(&f))
+                {
+                    saved_draft_files.push(f);
+                }
+            }
+        }
+        Self {
+            temp_thread_id: String::new(),
+            saved_workspace_id: String::new(),
+            remote_draft_key: Some(draft_key),
+            saved_draft_text,
+            saved_draft_inline_tokens,
+            saved_draft_references,
+            saved_draft_annotations,
+            saved_draft_images,
+            saved_draft_files,
+            saved_confirmed_slash: None,
+        }
+    }
 }
 
 /// Computes the canonical `ContextualError::scope` key for a local thread or workspace empty draft
@@ -1724,7 +1834,7 @@ impl WorkbenchShell {
                 recovery_id,
                 draft_key,
             } => (
-                Some("提交超时未确认，已暂存为仅手动恢复记录（不会自动重发）；若确认未送达，点击“重试”可无损恢复".into()),
+                Some("提交超时未确认，远端可能已受理；已暂存为仅手动恢复记录（不会自动重发），请核对远端对话确认未送达后再点击“重试”无损恢复".into()),
                 Some(crate::theme::ContextualRetryKind::RestoreRemoteDraftRecovery {
                     recovery_id,
                     draft_key,
@@ -1803,7 +1913,7 @@ impl WorkbenchShell {
     /// active session no longer supports that popover (e.g. switched to Pi, a remote thread, an
     /// unsaved draft, or Codex without a rate-limit snapshot yet).
     pub(super) fn close_unsupported_usage_quota_popover_if_needed(&mut self) -> bool {
-        let supports_quota = self.store.active_remote_thread.is_none()
+        let supports_quota = !self.store.is_remote_composer_target()
             && match self.store.active_harness() {
                 h if h.is_acp() => workbench_core::harness::acp_profile::AcpHarnessProfile::for_harness(h)
                     .is_some_and(|p| p.supports_agy_quota_banner),
@@ -1924,25 +2034,12 @@ impl WorkbenchShell {
         );
         let submission_id = expired.kind.submission_id().map(str::to_string);
         let outcome = if is_remote_submit {
-            if let Some(rollback) = expired.kind.into_rollback_payload()
-                && !rollback.is_empty()
-                && let Some(draft_key) = rollback.remote_draft_key.clone()
-            {
-                let recovery_id = submission_id
-                    .clone()
-                    .unwrap_or_else(|| self.next_remote_submission_id("rtimeout"));
-                self.stash_remote_draft_recovery(
-                    recovery_id.clone(),
+            if let Some(rollback) = expired.kind.into_rollback_payload() {
+                self.stash_unconfirmed_remote_timeout_recovery(
                     submission_id,
-                    draft_key.clone(),
                     origin_scope.clone(),
-                    RemoteDraftRecoveryReason::UnconfirmedTimeout,
                     rollback,
-                );
-                OptimisticRollbackOutcome::StashedForManualTimeoutRecovery {
-                    recovery_id,
-                    draft_key,
-                }
+                )
             } else {
                 OptimisticRollbackOutcome::NotApplied
             }
@@ -1964,6 +2061,40 @@ impl WorkbenchShell {
     pub(super) fn clear_submit_guard_timeout(&mut self) {
         if !self.submit_guard.is_submitting() {
             self.submit_guard_timeout_task = None;
+        }
+    }
+
+    /// Stashes a remote prompt whose confirmation timed out (`504 steer_timeout_unconfirmed` /
+    /// post-dispatch `rpc_timeout` / local `submit_guard` timeout) as a manual-only
+    /// `UnconfirmedTimeout` recovery record keyed by `submission_id` (`WO-211A`, `WO-211B` R5-P1-03).
+    /// NEVER overwrites the active composer draft and NEVER enqueues into auto-dequeue `queued_messages`.
+    pub(super) fn stash_unconfirmed_remote_timeout_recovery(
+        &mut self,
+        submission_id: Option<String>,
+        origin_scope: String,
+        rollback: OptimisticRollbackPayload,
+    ) -> OptimisticRollbackOutcome {
+        if rollback.is_empty() {
+            return OptimisticRollbackOutcome::NotApplied;
+        }
+        let Some(draft_key) = rollback.remote_draft_key.clone() else {
+            return OptimisticRollbackOutcome::NotApplied;
+        };
+        let clean_sid = submission_id.filter(|s| !s.is_empty());
+        let recovery_id = clean_sid
+            .clone()
+            .unwrap_or_else(|| self.next_remote_submission_id("rtimeout"));
+        self.stash_remote_draft_recovery(
+            recovery_id.clone(),
+            clean_sid,
+            draft_key.clone(),
+            origin_scope,
+            RemoteDraftRecoveryReason::UnconfirmedTimeout,
+            rollback,
+        );
+        OptimisticRollbackOutcome::StashedForManualTimeoutRecovery {
+            recovery_id,
+            draft_key,
         }
     }
 
@@ -2040,7 +2171,7 @@ impl WorkbenchShell {
             RemoteDraftRecoveryReason::UnconfirmedTimeout => (
                 "RemoteDraftTimeoutRecovery",
                 "此前有提交超时的草稿待确认",
-                "已暂存为仅手动恢复记录（不会自动重发）；若确认未送达，点击“重试”可无损恢复",
+                "已暂存为仅手动恢复记录（不会自动重发）；请核对远端对话确认未送达后再点击“重试”无损恢复",
             ),
             RemoteDraftRecoveryReason::SwappedComposerDraft => (
                 "RestoreRemoteDraftRecovery",
@@ -2084,6 +2215,52 @@ impl WorkbenchShell {
                 self.contextual_error = None;
             }
         }
+    }
+
+    /// Keeps a previously stashed `UnconfirmedTimeout` recovery entry as `UnconfirmedTimeout`
+    /// (NEVER promoting it to `ConfirmedFailure`) when a late `RemotePromptFailed` also carries
+    /// an unconfirmed timeout (`504` / `steer_timeout_unconfirmed` / `rpc_timeout`, `WO-211B` R5-P1-03).
+    pub(super) fn keep_timed_out_remote_recovery_unconfirmed(
+        &mut self,
+        submission_id: &str,
+        operation: String,
+        message: String,
+    ) -> bool {
+        if submission_id.is_empty() {
+            return false;
+        }
+        let matching_key = if self
+            .remote_draft_recoveries
+            .get(submission_id)
+            .is_some_and(|e| e.submission_id.as_deref() == Some(submission_id))
+        {
+            Some(submission_id.to_string())
+        } else {
+            self.remote_draft_recoveries
+                .iter()
+                .find(|(_, e)| e.submission_id.as_deref() == Some(submission_id))
+                .map(|(k, _)| k.clone())
+        };
+        let Some(key) = matching_key else {
+            return false;
+        };
+        let Some(entry) = self.remote_draft_recoveries.get_mut(&key) else {
+            return false;
+        };
+        entry.reason = RemoteDraftRecoveryReason::UnconfirmedTimeout;
+        let origin_scope = entry.origin_scope.clone();
+        let recovery_id = entry.recovery_id.clone();
+        let draft_key = entry.draft_key.clone();
+        self.set_submit_contextual_error_with_outcome(
+            origin_scope,
+            operation,
+            message,
+            OptimisticRollbackOutcome::StashedForManualTimeoutRecovery {
+                recovery_id,
+                draft_key,
+            },
+        );
+        true
     }
 
     /// Promotes a previously timed-out unconfirmed recovery entry to `ConfirmedFailure` when a
@@ -2631,7 +2808,7 @@ impl WorkbenchShell {
         self.expanded_composer.mode =
             crate::composer::normalize_mode_on_expand_open(self.expanded_composer.mode);
         self.expanded_composer.open = true;
-        if self.store.active_remote_thread.is_none() && self.slash_skills_scanned_key.is_none() {
+        if !self.store.is_remote_composer_target() && self.slash_skills_scanned_key.is_none() {
             self.ensure_slash_sources_loaded(cx);
         }
         self.expanded_composer
@@ -3437,9 +3614,9 @@ impl WorkbenchShell {
         self.header_more_menu_open = false;
         self.add_workspace_menu_open = false;
         let is_agy_local = self.store.active_harness() == HarnessKind::Agy
-            && self.store.active_remote_thread.is_none();
+            && !self.store.is_remote_composer_target();
         let is_codex_local_with_quota = self.store.active_harness() == HarnessKind::Codex
-            && self.store.active_remote_thread.is_none()
+            && !self.store.is_remote_composer_target()
             && self
                 .codex_rate_limits
                 .as_ref()
@@ -3582,18 +3759,62 @@ impl WorkbenchShell {
         );
     }
 
-    fn next_context_operation_id(&mut self, prefix: &str) -> String {
+    pub(super) fn next_context_operation_id(&mut self, prefix: &str) -> String {
         let seq = self.next_context_op_seq;
         self.next_context_op_seq = self.next_context_op_seq.saturating_add(1);
         format!("{prefix}-{seq}")
     }
 
+    /// Canonical tray key for active context retention proposals (`remote::<host_id>::<thread_id>`
+    /// for remote threads; local `thread_id` for local threads, `WO-211B`).
+    pub(crate) fn active_proposal_tray_key(&self) -> Option<String> {
+        if let Some(remote) = self.store.active_remote_thread.as_ref() {
+            Some(remote.draft_key())
+        } else {
+            self.store.active_thread_id.clone()
+        }
+    }
+
+    fn remote_context_proposal_decision_from_local(
+        decision: workbench_core::context::ContextProposalDecision,
+    ) -> workbench_core::peer::RemoteContextProposalDecision {
+        match decision {
+            workbench_core::context::ContextProposalDecision::KeepFact {
+                scope,
+                topic_key,
+                fact_kind,
+                content,
+            } => workbench_core::peer::RemoteContextProposalDecision::ApproveFact {
+                scope,
+                topic_key,
+                fact_kind,
+                content,
+            },
+            workbench_core::context::ContextProposalDecision::RegisterCredentialGuide {
+                alias,
+                purpose,
+                allowed_actions,
+                usage_hint,
+                require_approval,
+            } => workbench_core::peer::RemoteContextProposalDecision::ApproveCredentialGuide {
+                alias,
+                purpose,
+                allowed_actions,
+                usage_hint,
+                require_approval,
+            },
+            workbench_core::context::ContextProposalDecision::Ignore => {
+                workbench_core::peer::RemoteContextProposalDecision::Ignore
+            }
+        }
+    }
+
     pub(crate) fn toggle_proposal_tray_collapsed(&mut self, cx: &mut Context<Self>) {
-        let Some(tid) = self.store.active_thread_id.clone() else {
+        let Some(key) = self.active_proposal_tray_key() else {
             return;
         };
         self.proposal_trays
-            .entry(tid)
+            .entry(key)
             .or_default()
             .toggle_tray_collapsed();
         cx.notify();
@@ -3604,21 +3825,21 @@ impl WorkbenchShell {
         proposal_id: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(tid) = self.store.active_thread_id.clone() else {
+        let Some(key) = self.active_proposal_tray_key() else {
             return;
         };
         self.proposal_trays
-            .entry(tid)
+            .entry(key)
             .or_default()
             .toggle_card_expanded(&proposal_id);
         cx.notify();
     }
 
     pub(crate) fn dismiss_proposal_superseded_notice(&mut self, cx: &mut Context<Self>) {
-        let Some(tid) = self.store.active_thread_id.clone() else {
+        let Some(key) = self.active_proposal_tray_key() else {
             return;
         };
-        if let Some(tray) = self.proposal_trays.get_mut(&tid) {
+        if let Some(tray) = self.proposal_trays.get_mut(&key) {
             tray.superseded_notice = None;
             cx.notify();
         }
@@ -3653,6 +3874,38 @@ impl WorkbenchShell {
         else {
             return;
         };
+        let operation_id = self.next_context_operation_id("ctx-prop");
+        if let Some(remote) = self
+            .store
+            .active_remote_thread
+            .as_ref()
+            .filter(|r| r.summary.thread_id == proposal.thread_id)
+            .cloned()
+        {
+            let remote_key = remote.draft_key();
+            self.proposal_trays
+                .entry(remote_key)
+                .or_default()
+                .mark_saving(&proposal.proposal_id, operation_id.clone());
+            let request_seq = self.next_remote_ext_request_seq();
+            self.dispatch_core_command(UiCommand::ResolveRemoteContextProposal {
+                operation_id,
+                host_id: remote.host_id,
+                thread_id: remote.summary.thread_id,
+                shared_workspace_id: Some(remote.shared_workspace_id),
+                proposal_id: proposal.proposal_id,
+                decision: workbench_core::peer::RemoteContextProposalDecision::ApproveFact {
+                    scope,
+                    topic_key: topic_key.clone(),
+                    fact_kind,
+                    content: content.clone(),
+                },
+                view_generation: Some(remote.view_generation),
+                request_seq,
+            });
+            cx.notify();
+            return;
+        }
         let (lookup_facts, guides) = self
             .thread_context_inspectors
             .get(&proposal.thread_id)
@@ -3665,7 +3918,6 @@ impl WorkbenchShell {
                 lookup_facts,
                 guides,
             );
-        let operation_id = self.next_context_operation_id("ctx-prop");
         self.proposal_trays
             .entry(proposal.thread_id.clone())
             .or_default()
@@ -3701,6 +3953,40 @@ impl WorkbenchShell {
         else {
             return;
         };
+        let operation_id = self.next_context_operation_id("ctx-prop");
+        if let Some(remote) = self
+            .store
+            .active_remote_thread
+            .as_ref()
+            .filter(|r| r.summary.thread_id == proposal.thread_id)
+            .cloned()
+        {
+            let remote_key = remote.draft_key();
+            self.proposal_trays
+                .entry(remote_key)
+                .or_default()
+                .mark_saving(&proposal.proposal_id, operation_id.clone());
+            let request_seq = self.next_remote_ext_request_seq();
+            self.dispatch_core_command(UiCommand::ResolveRemoteContextProposal {
+                operation_id,
+                host_id: remote.host_id,
+                thread_id: remote.summary.thread_id,
+                shared_workspace_id: Some(remote.shared_workspace_id),
+                proposal_id: proposal.proposal_id,
+                decision:
+                    workbench_core::peer::RemoteContextProposalDecision::ApproveCredentialGuide {
+                        alias: alias.clone(),
+                        purpose: purpose.clone(),
+                        allowed_actions: allowed_actions.clone(),
+                        usage_hint: usage_hint.clone(),
+                        require_approval,
+                    },
+                view_generation: Some(remote.view_generation),
+                request_seq,
+            });
+            cx.notify();
+            return;
+        }
         let (lookup_facts, guides) = self
             .thread_context_inspectors
             .get(&proposal.thread_id)
@@ -3713,7 +3999,6 @@ impl WorkbenchShell {
                 lookup_facts,
                 guides,
             );
-        let operation_id = self.next_context_operation_id("ctx-prop");
         self.proposal_trays
             .entry(proposal.thread_id.clone())
             .or_default()
@@ -3741,6 +4026,32 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         let operation_id = self.next_context_operation_id("ctx-ign");
+        if let Some(remote) = self
+            .store
+            .active_remote_thread
+            .as_ref()
+            .filter(|r| r.summary.thread_id == proposal.thread_id)
+            .cloned()
+        {
+            let remote_key = remote.draft_key();
+            self.proposal_trays
+                .entry(remote_key)
+                .or_default()
+                .mark_saving(&proposal.proposal_id, operation_id.clone());
+            let request_seq = self.next_remote_ext_request_seq();
+            self.dispatch_core_command(UiCommand::ResolveRemoteContextProposal {
+                operation_id,
+                host_id: remote.host_id,
+                thread_id: remote.summary.thread_id,
+                shared_workspace_id: Some(remote.shared_workspace_id),
+                proposal_id: proposal.proposal_id,
+                decision: workbench_core::peer::RemoteContextProposalDecision::Ignore,
+                view_generation: Some(remote.view_generation),
+                request_seq,
+            });
+            cx.notify();
+            return;
+        }
         self.proposal_trays
             .entry(proposal.thread_id.clone())
             .or_default()
@@ -3762,9 +4073,16 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tray_key = self
+            .store
+            .active_remote_thread
+            .as_ref()
+            .filter(|r| r.summary.thread_id == proposal.thread_id)
+            .map(|r| r.draft_key())
+            .unwrap_or_else(|| proposal.thread_id.clone());
         let draft = self
             .proposal_trays
-            .entry(proposal.thread_id.clone())
+            .entry(tray_key)
             .or_default()
             .begin_edit(&proposal);
         let key_text = if draft.is_credential_guide {
@@ -3796,7 +4114,7 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tid) = self.store.active_thread_id.clone() else {
+        let Some(tid) = self.active_proposal_tray_key() else {
             return;
         };
         let Some(draft) = self
@@ -3845,7 +4163,7 @@ impl WorkbenchShell {
         scope: workbench_core::context::FactScopeKind,
         cx: &mut Context<Self>,
     ) {
-        let Some(tid) = self.store.active_thread_id.clone() else {
+        let Some(tid) = self.active_proposal_tray_key() else {
             return;
         };
         if let Some(draft) = self
@@ -3863,7 +4181,7 @@ impl WorkbenchShell {
         fact_kind: workbench_core::context::FactKind,
         cx: &mut Context<Self>,
     ) {
-        let Some(tid) = self.store.active_thread_id.clone() else {
+        let Some(tid) = self.active_proposal_tray_key() else {
             return;
         };
         if let Some(draft) = self
@@ -3877,7 +4195,7 @@ impl WorkbenchShell {
     }
 
     pub(crate) fn toggle_proposal_edit_require_approval(&mut self, cx: &mut Context<Self>) {
-        let Some(tid) = self.store.active_thread_id.clone() else {
+        let Some(tid) = self.active_proposal_tray_key() else {
             return;
         };
         if let Some(draft) = self
@@ -3891,7 +4209,7 @@ impl WorkbenchShell {
     }
 
     pub(crate) fn cancel_edit_context_proposal(&mut self, cx: &mut Context<Self>) {
-        let Some(tid) = self.store.active_thread_id.clone() else {
+        let Some(tid) = self.active_proposal_tray_key() else {
             return;
         };
         if let Some(tray) = self.proposal_trays.get_mut(&tid) {
@@ -3901,7 +4219,7 @@ impl WorkbenchShell {
     }
 
     pub(crate) fn commit_edited_context_proposal(&mut self, cx: &mut Context<Self>) {
-        let Some(tid) = self.store.active_thread_id.clone() else {
+        let Some(tid) = self.active_proposal_tray_key() else {
             return;
         };
         let Some(draft) = self
@@ -3911,14 +4229,34 @@ impl WorkbenchShell {
         else {
             return;
         };
+        let decision = draft.to_decision();
+        let operation_id = self.next_context_operation_id("ctx-edit-prop");
+        if let Some(remote) = self.store.active_remote_thread.clone() {
+            let remote_key = remote.draft_key();
+            self.proposal_trays
+                .entry(remote_key)
+                .or_default()
+                .mark_saving(&draft.proposal_id, operation_id.clone());
+            let request_seq = self.next_remote_ext_request_seq();
+            self.dispatch_core_command(UiCommand::ResolveRemoteContextProposal {
+                operation_id,
+                host_id: remote.host_id,
+                thread_id: remote.summary.thread_id,
+                shared_workspace_id: Some(remote.shared_workspace_id),
+                proposal_id: draft.proposal_id,
+                decision: Self::remote_context_proposal_decision_from_local(decision),
+                view_generation: Some(remote.view_generation),
+                request_seq,
+            });
+            cx.notify();
+            return;
+        }
         let (lookup_facts, guides) = self
             .thread_context_inspectors
             .get(&tid)
             .map(|s| (s.target_lookup_facts(), s.credential_guides.as_slice()))
             .unwrap_or((&[], &[]));
         let expected_target = draft.resolve_expected_target(lookup_facts, guides);
-        let decision = draft.to_decision();
-        let operation_id = self.next_context_operation_id("ctx-edit-prop");
         self.proposal_trays
             .entry(tid.clone())
             .or_default()
@@ -5058,6 +5396,8 @@ impl WorkbenchShell {
                 };
                 let origin_scope =
                     remote_contextual_error_scope(&remote.host_id, &remote.summary.thread_id);
+                let explicit_steer = mode == ComposerSubmitMode::BypassQueueDirectSend
+                    && self.is_active_thread_running_for_queue();
                 let cmd = if !draft_payload.images.is_empty() || !draft_payload.files.is_empty() {
                     UiCommand::SendRemoteMediaPrompt {
                         host_id: remote.host_id,
@@ -5068,6 +5408,7 @@ impl WorkbenchShell {
                         annotations: draft_payload.annotations,
                         images: draft_payload.images,
                         files: draft_payload.files,
+                        steer: explicit_steer,
                         draft_key: draft_key.clone(),
                         draft_version: draft_payload.version,
                         submission_id,
@@ -5079,6 +5420,7 @@ impl WorkbenchShell {
                         shared_workspace_id: Some(remote.shared_workspace_id),
                         content: raw,
                         references: draft_payload.references,
+                        steer: explicit_steer,
                         draft_key: draft_key.clone(),
                         draft_version: draft_payload.version,
                         submission_id,
@@ -5091,6 +5433,7 @@ impl WorkbenchShell {
                         content: raw,
                         references: draft_payload.references,
                         annotations: draft_payload.annotations,
+                        steer: explicit_steer,
                         draft_key: draft_key.clone(),
                         draft_version: draft_payload.version,
                         submission_id,
@@ -5975,6 +6318,7 @@ impl WorkbenchShell {
         };
 
         let item_cloned = item.clone();
+        let explicit_steer = self.is_active_thread_running_for_queue();
         let dispatch_res = if let Some(remote) = self.store.active_remote_thread.clone() {
             self.dispatch_resolved_to_remote_thread(
                 remote.host_id,
@@ -5983,6 +6327,7 @@ impl WorkbenchShell {
                 thread_key.clone(),
                 resolved,
                 vec![item_cloned],
+                explicit_steer,
                 cx,
             )
         } else {
@@ -6118,6 +6463,7 @@ impl WorkbenchShell {
                 thread_key.clone(),
                 resolved,
                 combined_items,
+                is_running,
                 cx,
             )
         } else {
@@ -6220,6 +6566,7 @@ impl WorkbenchShell {
                 draft_key.clone(),
                 resolved,
                 vec![item.clone()],
+                false,
                 cx,
             )
             .is_err()
@@ -6344,6 +6691,7 @@ impl WorkbenchShell {
         draft_key: String,
         resolved: ResolvedQueuedSubmission,
         restore_items: Vec<QueuedMessage>,
+        steer: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.reject_stale_annotations(&draft_key, &resolved.annotations, cx)?;
@@ -6359,6 +6707,7 @@ impl WorkbenchShell {
                     annotations: resolved.annotations,
                     images: resolved.images,
                     files: resolved.files,
+                    steer,
                     draft_key: String::new(),
                     draft_version: 0,
                     submission_id: submission_id.clone(),
@@ -6370,6 +6719,7 @@ impl WorkbenchShell {
                     shared_workspace_id: Some(shared_workspace_id),
                     content: resolved.content,
                     references: resolved.references,
+                    steer,
                     draft_key: String::new(),
                     draft_version: 0,
                     submission_id: submission_id.clone(),
@@ -6382,6 +6732,7 @@ impl WorkbenchShell {
                     content: resolved.content,
                     references: resolved.references,
                     annotations: resolved.annotations,
+                    steer,
                     draft_key: String::new(),
                     draft_version: 0,
                     submission_id: submission_id.clone(),
@@ -6445,7 +6796,7 @@ impl WorkbenchShell {
                     input.set_selected_range(draft_len..draft_len, cx);
                 }
             });
-            if has_inline_tokens && self.store.active_remote_thread.is_none() {
+            if has_inline_tokens && !self.store.is_remote_composer_target() {
                 self.ensure_slash_sources_loaded(cx);
             }
             if self.expanded_composer.open {
@@ -6510,13 +6861,13 @@ impl WorkbenchShell {
             return SlashMenuOverlayState::default();
         }
 
-        let skills: &[SlashSkillEntry] = if self.store.active_remote_thread.is_none() {
+        let is_local_target = !self.store.is_remote_composer_target();
+        let skills: &[SlashSkillEntry] = if is_local_target {
             &self.slash_discovered_skills
         } else {
             &[]
         };
-        let is_scanning_skills =
-            self.store.active_remote_thread.is_none() && self.slash_skills_scan_in_flight;
+        let is_scanning_skills = is_local_target && self.slash_skills_scan_in_flight;
         let projection = self.store.build_unified_slash_menu_projection(
             &query,
             skills,
@@ -6646,56 +6997,130 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Ensures workspace file paths (scanned off the UI thread) and historical pinned messages
-    /// are asynchronously loaded for the `@` completion popover (`V3-15`).
-    pub(super) fn ensure_mention_sources_loaded(&mut self, cx: &mut Context<Self>) {
-        let workspace_root = if self.store.active_remote_thread.is_none() {
-            self.store
-                .active_thread_workspace()
-                .map(|w| w.path.trim().to_string())
-                .filter(|p| !p.is_empty())
-        } else {
-            None
-        };
+    /// Lazily ensures one directory (`""` for workspace root, or `"crates/app"`) is populated in
+    /// the shared remote `list_dir` RPC cache for `@file` completion (`WO-211B`), strictly respecting
+    /// `allow_read_files` and single-flight deduplication without hijacking the right panel's folder.
+    pub(super) fn ensure_remote_mention_dir_loaded(
+        &mut self,
+        host_id: &str,
+        shared_workspace_id: &str,
+        dir_rel: &str,
+    ) {
+        let next_scope = Some((host_id.to_string(), shared_workspace_id.to_string()));
+        if self.right_files.remote_files.scope != next_scope {
+            self.clear_remote_mention_failed_dirs();
+        }
+        self.right_files.sync_remote_scope(next_scope);
+        if let Some(caps) = self
+            .store
+            .remote_capabilities_for(host_id, Some(shared_workspace_id))
+            && !caps.capabilities.allow_read_files
+        {
+            self.right_files.remote_files.permission_denied = true;
+            return;
+        }
+        if self.right_files.remote_files.permission_denied
+            || self
+                .right_files
+                .remote_files
+                .loaded_dirs
+                .contains_key(dir_rel)
+        {
+            return;
+        }
+        let key = (
+            host_id.to_string(),
+            shared_workspace_id.to_string(),
+            dir_rel.to_string(),
+        );
+        if self.remote_mention_loading_dirs.contains(&key)
+            || self.remote_mention_failed_dirs.contains(&key)
+        {
+            return;
+        }
+        if self.core_handle.is_some() {
+            self.remote_mention_loading_dirs.insert(key.clone());
+            if self
+                .try_dispatch_core_command(UiCommand::LoadRemoteWorkspaceDir {
+                    host_id: host_id.to_string(),
+                    shared_workspace_id: shared_workspace_id.to_string(),
+                    relative_path: (!dir_rel.is_empty()).then_some(dir_rel.to_string()),
+                    source: workbench_core::command::RemoteWorkspaceDirSource::MentionAutocomplete,
+                })
+                .is_err()
+            {
+                self.remote_mention_loading_dirs.remove(&key);
+                self.remote_mention_failed_dirs.insert(key);
+            }
+        }
+    }
 
-        if let Some(root) = workspace_root {
-            if self.mention_scanned_workspace_root.as_deref() != Some(root.as_str()) {
-                self.mention_scanned_workspace_root = Some(root.clone());
+    /// Ensures workspace file paths (local background scan OR remote `list_dir` RPC cache) and
+    /// historical pinned messages are asynchronously loaded for the `@` completion popover
+    /// (`V3-15`, `WO-211B`).
+    pub(super) fn ensure_mention_sources_loaded(&mut self, cx: &mut Context<Self>) {
+        if let Some((host_id, sw_id)) = self.active_remote_files_scope() {
+            if self.mention_scanned_workspace_root.is_some()
+                || !self.mention_scanned_files.is_empty()
+                || self.mention_file_scan_in_flight
+            {
+                self.mention_scanned_workspace_root = None;
                 self.mention_scan_gen = self.mention_scan_gen.saturating_add(1);
-                let scan_gen = self.mention_scan_gen;
                 self.mention_scanned_files.clear();
                 self.mention_files_truncated = false;
-                self.mention_file_scan_in_flight = true;
-                let root_for_scan = PathBuf::from(&root);
-                let expected_root = root;
-                self.mention_file_scan_task = Some(cx.spawn(async move |weak, cx| {
-                    let scan = cx
-                        .background_executor()
-                        .spawn(async move {
-                            scan_workspace_files(&root_for_scan, DEFAULT_MAX_WORKSPACE_SCAN_FILES)
-                        })
-                        .await;
-                    let _ = weak.update(cx, |this, cx| {
-                        if this.mention_scan_gen == scan_gen
-                            && this.mention_scanned_workspace_root.as_deref()
-                                == Some(expected_root.as_str())
-                        {
-                            this.mention_scanned_files = scan.files;
-                            this.mention_files_truncated = scan.truncated;
-                            this.mention_file_scan_in_flight = false;
-                            this.mention_file_scan_task = None;
-                            cx.notify();
-                        }
-                    });
-                }));
+                self.mention_file_scan_in_flight = false;
+                self.mention_file_scan_task = None;
             }
-        } else if self.mention_scanned_workspace_root.is_some() {
-            self.mention_scanned_workspace_root = None;
-            self.mention_scan_gen = self.mention_scan_gen.saturating_add(1);
-            self.mention_scanned_files.clear();
-            self.mention_files_truncated = false;
-            self.mention_file_scan_in_flight = false;
-            self.mention_file_scan_task = None;
+            self.ensure_remote_mention_dir_loaded(&host_id, &sw_id, "");
+        } else {
+            let workspace_root = self
+                .store
+                .active_thread_workspace()
+                .map(|w| w.path.trim().to_string())
+                .filter(|p| !p.is_empty());
+
+            if let Some(root) = workspace_root {
+                if self.mention_scanned_workspace_root.as_deref() != Some(root.as_str()) {
+                    self.mention_scanned_workspace_root = Some(root.clone());
+                    self.mention_scan_gen = self.mention_scan_gen.saturating_add(1);
+                    let scan_gen = self.mention_scan_gen;
+                    self.mention_scanned_files.clear();
+                    self.mention_files_truncated = false;
+                    self.mention_file_scan_in_flight = true;
+                    let root_for_scan = PathBuf::from(&root);
+                    let expected_root = root;
+                    self.mention_file_scan_task = Some(cx.spawn(async move |weak, cx| {
+                        let scan = cx
+                            .background_executor()
+                            .spawn(async move {
+                                scan_workspace_files(
+                                    &root_for_scan,
+                                    DEFAULT_MAX_WORKSPACE_SCAN_FILES,
+                                )
+                            })
+                            .await;
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.mention_scan_gen == scan_gen
+                                && this.mention_scanned_workspace_root.as_deref()
+                                    == Some(expected_root.as_str())
+                            {
+                                this.mention_scanned_files = scan.files;
+                                this.mention_files_truncated = scan.truncated;
+                                this.mention_file_scan_in_flight = false;
+                                this.mention_file_scan_task = None;
+                                cx.notify();
+                            }
+                        });
+                    }));
+                }
+            } else if self.mention_scanned_workspace_root.is_some() {
+                self.mention_scanned_workspace_root = None;
+                self.mention_scan_gen = self.mention_scan_gen.saturating_add(1);
+                self.mention_scanned_files.clear();
+                self.mention_files_truncated = false;
+                self.mention_file_scan_in_flight = false;
+                self.mention_file_scan_task = None;
+            }
         }
 
         if self.core_handle.is_some() {
@@ -6731,6 +7156,7 @@ impl WorkbenchShell {
                 self.expanded_composer.mode,
             )
         {
+            self.clear_remote_mention_failed_dirs();
             return MentionMenuOverlayState::default();
         }
         let snapshot = self.active_composer_textarea().read(cx);
@@ -6752,20 +7178,60 @@ impl WorkbenchShell {
         };
 
         if !open {
+            self.clear_remote_mention_failed_dirs();
             return MentionMenuOverlayState::default();
         }
 
-        let files: &[String] = if self.store.active_remote_thread.is_none() {
-            &self.mention_scanned_files
-        } else {
-            &[]
-        };
-        let is_scanning =
-            self.store.active_remote_thread.is_none() && self.mention_file_scan_in_flight;
-        let truncated = self.store.active_remote_thread.is_none() && self.mention_files_truncated;
-        let projection =
+        let projection = if let Some((host_id, sw_id)) = self.active_remote_files_scope() {
+            let current_query_key = (host_id.clone(), sw_id.clone(), query.clone());
+            if self
+                .remote_mention_last_query
+                .as_ref()
+                .is_some_and(|prev| prev != &current_query_key)
+            {
+                self.remote_mention_failed_dirs.clear();
+            }
+            self.remote_mention_last_query = Some(current_query_key);
+            self.ensure_remote_mention_dir_loaded(&host_id, &sw_id, "");
+            // If user types a subdirectory path like `src/app/m`, opportunistically load known
+            // cached directory prefixes via `list_dir` without touching local disk (`WO-211B`).
+            let normalized_q = query.replace('\\', "/");
+            if let Some((dir_part, _)) = normalized_q.rsplit_once('/') {
+                let mut acc = String::new();
+                for seg in dir_part.split('/').filter(|s| !s.is_empty()) {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(seg);
+                    if self
+                        .right_files
+                        .remote_files
+                        .is_known_dir(&host_id, &sw_id, &acc)
+                    {
+                        self.ensure_remote_mention_dir_loaded(&host_id, &sw_id, &acc);
+                    }
+                }
+            }
+            let remote_files = self
+                .right_files
+                .remote_files
+                .collect_cached_file_paths(&host_id, &sw_id);
+            let is_scanning = self
+                .remote_mention_loading_dirs
+                .iter()
+                .any(|(h, sw, _)| h == &host_id && sw == &sw_id)
+                || (self.right_files.remote_files.matches_scope(&host_id, &sw_id)
+                    && self.right_files.remote_files.loading_dir.is_some());
             self.store
-                .build_mention_menu_projection(&query, files, is_scanning, truncated);
+                .build_mention_menu_projection(&query, &remote_files, is_scanning, false)
+        } else {
+            self.clear_remote_mention_failed_dirs();
+            let files: &[String] = &self.mention_scanned_files;
+            let is_scanning = self.mention_file_scan_in_flight;
+            let truncated = self.mention_files_truncated;
+            self.store
+                .build_mention_menu_projection(&query, files, is_scanning, truncated)
+        };
         let items = projection.selectable_items();
         let total = items.len();
         if total == 0 {
@@ -6798,6 +7264,7 @@ impl WorkbenchShell {
 
     pub(super) fn dismiss_mention_menu(&mut self, cx: &mut Context<Self>) {
         self.mention_menu_manual_open = false;
+        self.clear_remote_mention_failed_dirs();
         let text = self.active_composer_textarea().read(cx).value().to_string();
         self.mention_menu_dismissed_text = Some(text);
         cx.notify();
@@ -6809,6 +7276,7 @@ impl WorkbenchShell {
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
         self.slash_menu_manual_open = false;
+        self.clear_remote_mention_failed_dirs();
         if self.mention_menu_manual_open {
             self.mention_menu_manual_open = false;
         } else {
@@ -7990,6 +8458,12 @@ impl WorkbenchShell {
         event: &InlineTokenHoverEvent,
         cx: &mut Context<Self>,
     ) {
+        if self.store.is_remote_composer_target() {
+            if self.hovered_inline_skill.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
         let token_id = event.token().id().to_string();
         let range = event.range();
         if event.is_hovered() {
@@ -8010,7 +8484,7 @@ impl WorkbenchShell {
                 self.hovered_inline_skill = Some(next);
                 if self.slash_discovered_skills.is_empty()
                     && !self.slash_skills_scan_in_flight
-                    && self.store.active_remote_thread.is_none()
+                    && !self.store.is_remote_composer_target()
                 {
                     self.ensure_slash_sources_loaded(cx);
                 }
@@ -8133,7 +8607,7 @@ impl WorkbenchShell {
             SlashMenuItem::Skill(_) => unreachable!("handled above as in-place InlineToken"),
             SlashMenuItem::HarnessCommand(cmd) => {
                 if self.store.active_thread_id.is_none()
-                    && self.store.active_remote_thread.is_none()
+                    && !self.store.is_remote_composer_target()
                     && self.store.selected_new_thread_harness != cmd.harness
                 {
                     self.store.set_new_thread_harness(cmd.harness);
@@ -8150,7 +8624,7 @@ impl WorkbenchShell {
                 // Blank session selecting an agy native command aligns target harness to Agy
                 // without spawning `agy.EXE` until the user actually submits.
                 if self.store.active_thread_id.is_none()
-                    && self.store.active_remote_thread.is_none()
+                    && !self.store.is_remote_composer_target()
                     && self.store.selected_new_thread_harness != HarnessKind::Agy
                 {
                     self.store.set_new_thread_harness(HarnessKind::Agy);

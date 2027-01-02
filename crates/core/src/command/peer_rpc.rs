@@ -738,6 +738,9 @@ impl CoreWorker {
         if grant.has_capability(PeerCapabilityKind::Send) {
             features.push(FEATURE_ATTACHMENT_UPLOAD_V1.to_string());
             features.push(FEATURE_THREAD_REFERENCES_V1.to_string());
+            if grant.has_capability(PeerCapabilityKind::Steer) {
+                features.push(FEATURE_REMOTE_STEER_V1.to_string());
+            }
         }
         if grant.has_capability(PeerCapabilityKind::ReadThread) {
             features.push(FEATURE_CONTEXT_PROPOSALS_V1.to_string());
@@ -786,6 +789,16 @@ impl CoreWorker {
         reply_tx: ControlOneshotSender<Result<ControlResponse, ControlError>>,
         now: i64,
     ) {
+        if method == METHOD_THREAD_SEND {
+            if let Err(rej) = audit_remote_json_value_for_method(method, &params) {
+                let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(
+                    PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason),
+                )));
+                return;
+            }
+            self.handle_peer_thread_send_control(ctx, params, reply_tx, now);
+            return;
+        }
         if method != METHOD_GET_CAPABILITIES {
             let reply = self.handle_peer_rpc_call(ctx, method, params, now);
             let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(reply)));
@@ -955,6 +968,263 @@ impl CoreWorker {
             );
             let _ = reply_tx.send(Ok(ControlResponse::PeerRpcResult(reply)));
         });
+    }
+
+    fn handle_peer_thread_send_control(
+        &mut self,
+        ctx: &PeerContext,
+        params: serde_json::Value,
+        reply_tx: ControlOneshotSender<Result<ControlResponse, ControlError>>,
+        now: i64,
+    ) {
+        let mut reply_slot = Some(reply_tx);
+        if let Some(reply) = self.handle_peer_thread_send_inner(ctx, params, &mut reply_slot, now)
+            && let Some(tx) = reply_slot.take()
+        {
+            let _ = tx.send(Ok(ControlResponse::PeerRpcResult(reply)));
+        }
+    }
+
+    /// Executes `METHOD_THREAD_SEND`. When `reply_slot` is `Some` and `req.steer == true`
+    /// triggers an asynchronous Codex `turn/steer` or deferred ACP steer, ownership of the
+    /// reply channel transfers to that async/deferred steer and this returns `None` so
+    /// `CoreWorker` never blocks while still delivering the authoritative outcome (`WO-211B` R2-P1-02).
+    fn handle_peer_thread_send_inner(
+        &mut self,
+        ctx: &PeerContext,
+        params: serde_json::Value,
+        reply_slot: &mut Option<ControlOneshotSender<Result<ControlResponse, ControlError>>>,
+        now: i64,
+    ) -> Option<PeerRpcControlReply> {
+        let caller_host_id = ctx.caller_host_id.as_str();
+        let local_host_id = self.host_identity.host_id().to_string();
+        let caller_principal = format!("peer:{caller_host_id}");
+
+        let grant = match self.authorize_peer_request(ctx, &[PeerCapabilityKind::Send], now) {
+            Ok(g) => g,
+            Err(reply) => return Some(*reply),
+        };
+        let req: RemoteThreadSendParams = match parse_strict_rpc_params(params) {
+            Ok(v) => v,
+            Err(reply) => return Some(*reply),
+        };
+        if req.steer && !grant.has_capability(PeerCapabilityKind::Steer) {
+            return Some(PeerRpcControlReply::err(
+                403,
+                "permission_denied",
+                "caller peer grant lacks required capability 'allow_steer'",
+            ));
+        }
+        if req.message.trim().is_empty()
+            && req.annotations.is_empty()
+            && req.image_attachments.is_empty()
+            && req.file_attachments.is_empty()
+        {
+            return Some(PeerRpcControlReply::err(
+                400,
+                "invalid_payload",
+                "thread_send message must not be empty",
+            ));
+        }
+        let (meta, ws) = match self.authorize_peer_thread(
+            &grant,
+            &req.thread_id,
+            req.shared_workspace_id.as_deref(),
+            now,
+        ) {
+            Ok(pair) => pair,
+            Err(reply) => return Some(*reply),
+        };
+        if req.steer && !self.has_steerable_active_turn(&meta.id, meta.harness) {
+            return Some(PeerRpcControlReply::err(
+                409,
+                "no_active_turn",
+                "target thread has no active steerable turn; send a normal prompt instead",
+            ));
+        }
+        if !req.steer
+            && !grant.has_capability(PeerCapabilityKind::Steer)
+            && self.has_active_or_launching_turn(&meta.id, meta.harness)
+        {
+            return Some(PeerRpcControlReply::err(
+                403,
+                "permission_denied",
+                "caller peer grant lacks required capability 'allow_steer' while a turn is running",
+            ));
+        }
+        let steer_policy = if req.steer {
+            PromptSteerPolicy::RequireSteer
+        } else if !grant.has_capability(PeerCapabilityKind::Steer) {
+            PromptSteerPolicy::ForbidSteer
+        } else {
+            PromptSteerPolicy::Auto
+        };
+        // P1-R12-01(b/c): Before accepting a remote prompt on an ACP thread whose live
+        // client is pending recycle, recycle it if background activity is now idle; if
+        // background activity is still running, reject with 409 rather than sending on a
+        // dirty client with diverged in-process config.
+        if meta.harness.is_acp() && self.agy_pending_recycle_threads.contains_key(&meta.id) {
+            self.try_recycle_pending_agy_client_if_idle(&meta.id, now);
+            if self.agy_pending_recycle_threads.contains_key(&meta.id)
+                && self.agy_clients.contains_key(&meta.id)
+            {
+                return Some(PeerRpcControlReply::err(
+                    409,
+                    "session_pending_recycle",
+                    format!(
+                        "{} 当前会话存在待回收的配置变更且仍有后台任务运行中，暂不能在未回收的会话上发送新消息，请等待后台任务结束后重试",
+                        meta.harness.label()
+                    ),
+                ));
+            }
+        }
+        let validated_images = match validate_remote_send_image_attachments(
+            self.db.attachments_dir(),
+            &req.image_attachments,
+        ) {
+            Ok(imgs) => imgs,
+            Err(err) => {
+                return Some(PeerRpcControlReply::err(
+                    err.status_code,
+                    err.code,
+                    err.message,
+                ));
+            }
+        };
+        let validated_files = match validate_remote_send_file_attachments_for_workspace(
+            self.db.attachments_dir(),
+            Some(&ws.shared_workspace_id),
+            &req.file_attachments,
+        ) {
+            Ok(files) => files,
+            Err(err) => {
+                return Some(PeerRpcControlReply::err(
+                    err.status_code,
+                    err.code,
+                    err.message,
+                ));
+            }
+        };
+        let composed_content =
+            crate::model::compose_prompt_with_file_paths(&req.message, &validated_files);
+        let normalized_refs = normalize_incoming_peer_references(req.references, &local_host_id);
+        let origin = SubmitOrigin::Delegation {
+            request_id: meta
+                .delegation_request_id
+                .clone()
+                .unwrap_or_else(|| format!("peer-send-{caller_host_id}-{now}")),
+            parent_thread_id: caller_principal,
+        };
+        let mut pending_steer = if req.steer {
+            reply_slot.take().map(|tx| {
+                PendingRemoteSteerReply::new(
+                    tx,
+                    local_host_id.clone(),
+                    meta.id.clone(),
+                    meta.harness,
+                )
+            })
+        } else {
+            None
+        };
+        let had_async_reply_slot = pending_steer.is_some();
+        let outcome = if !validated_images.is_empty() {
+            self.handle_submit_prompt_inner_with_options(
+                "SubmitMediaPrompt",
+                meta.workspace_id.clone(),
+                Some(meta.id.clone()),
+                composed_content,
+                meta.harness,
+                meta.model_id.clone(),
+                meta.thinking_level,
+                origin,
+                normalized_refs,
+                req.annotations,
+                validated_images,
+                false,
+                true,
+                steer_policy,
+                &mut pending_steer,
+                now,
+            )
+        } else if req.annotations.is_empty() {
+            self.handle_submit_prompt_inner_with_options(
+                "SubmitPrompt",
+                meta.workspace_id.clone(),
+                Some(meta.id.clone()),
+                composed_content,
+                meta.harness,
+                meta.model_id.clone(),
+                meta.thinking_level,
+                origin,
+                normalized_refs,
+                Vec::new(),
+                Vec::new(),
+                false,
+                false,
+                steer_policy,
+                &mut pending_steer,
+                now,
+            )
+        } else {
+            self.handle_submit_prompt_inner_with_options(
+                "SubmitAnnotatedPrompt",
+                meta.workspace_id.clone(),
+                Some(meta.id.clone()),
+                composed_content,
+                meta.harness,
+                meta.model_id.clone(),
+                meta.thinking_level,
+                origin,
+                normalized_refs,
+                req.annotations,
+                Vec::new(),
+                false,
+                false,
+                steer_policy,
+                &mut pending_steer,
+                now,
+            )
+        };
+        // Ownership transferred to async Codex `turn/steer` or deferred ACP steer queue:
+        // do not reply early; that path will deliver the real success/409 steer_failed receipt.
+        if had_async_reply_slot && pending_steer.is_none() && outcome.submitted && outcome.steered {
+            return None;
+        }
+        if let Some(pending) = pending_steer.take()
+            && let Some(tx) = pending.into_raw_sender()
+        {
+            *reply_slot = Some(tx);
+        }
+        if !outcome.submitted {
+            return Some(PeerRpcControlReply::err(
+                400,
+                "submit_rejected",
+                "host rejected message submission (check model vision support or thread state)",
+            ));
+        }
+        if req.steer && !outcome.steered {
+            return Some(PeerRpcControlReply::err(
+                409,
+                "steer_failed",
+                outcome
+                    .steer_error
+                    .unwrap_or_else(|| "host failed to steer active turn".to_string()),
+            ));
+        }
+        let latest_seq = self
+            .db
+            .load_transcript_tail(&meta.id, 1)
+            .ok()
+            .and_then(|p| p.latest_seq);
+        Some(PeerRpcControlReply::ok(serde_json::json!({
+            "ok": true,
+            "host_id": local_host_id,
+            "thread_id": meta.id,
+            "harness": meta.harness.code(),
+            "latest_seq": latest_seq,
+            "steered": outcome.steered,
+        })))
     }
 
     fn authorize_peer_workspace(
@@ -3917,164 +4187,15 @@ impl CoreWorker {
                 }
             }
             METHOD_THREAD_SEND => {
-                let grant = match self.authorize_peer_request(
-                    ctx,
-                    &[PeerCapabilityKind::Send],
-                    now,
-                ) {
-                    Ok(g) => g,
-                    Err(reply) => return *reply,
-                };
-                let req: RemoteThreadSendParams = match parse_strict_rpc_params(params) {
-                    Ok(v) => v,
-                    Err(reply) => return *reply,
-                };
-                if req.steer && !grant.has_capability(PeerCapabilityKind::Steer) {
-                    return PeerRpcControlReply::err(
-                        403,
-                        "permission_denied",
-                        "caller peer grant lacks required capability 'allow_steer'",
-                    );
-                }
-                if req.message.trim().is_empty()
-                    && req.annotations.is_empty()
-                    && req.image_attachments.is_empty()
-                    && req.file_attachments.is_empty()
-                {
-                    return PeerRpcControlReply::err(
-                        400,
-                        "invalid_payload",
-                        "thread_send message must not be empty",
-                    );
-                }
-                let (meta, ws) = match self.authorize_peer_thread(
-                    &grant,
-                    &req.thread_id,
-                    req.shared_workspace_id.as_deref(),
-                    now,
-                ) {
-                    Ok(pair) => pair,
-                    Err(reply) => return *reply,
-                };
-                // P1-R12-01(b/c): Before accepting a remote prompt on an ACP thread whose live
-                // client is pending recycle, recycle it if background activity is now idle; if
-                // background activity is still running, reject with 409 rather than sending on a
-                // dirty client with diverged in-process config.
-                if meta.harness.is_acp() && self.agy_pending_recycle_threads.contains_key(&meta.id) {
-                    self.try_recycle_pending_agy_client_if_idle(&meta.id, now);
-                    if self.agy_pending_recycle_threads.contains_key(&meta.id)
-                        && self.agy_clients.contains_key(&meta.id)
-                    {
-                        return PeerRpcControlReply::err(
-                            409,
-                            "session_pending_recycle",
-                            format!(
-                                "{} 当前会话存在待回收的配置变更且仍有后台任务运行中，暂不能在未回收的会话上发送新消息，请等待后台任务结束后重试",
-                                meta.harness.label()
-                            ),
-                        );
-                    }
-                }
-                let validated_images = match validate_remote_send_image_attachments(
-                    self.db.attachments_dir(),
-                    &req.image_attachments,
-                ) {
-                    Ok(imgs) => imgs,
-                    Err(err) => {
-                        return PeerRpcControlReply::err(err.status_code, err.code, err.message);
-                    }
-                };
-                let validated_files = match validate_remote_send_file_attachments_for_workspace(
-                    self.db.attachments_dir(),
-                    Some(&ws.shared_workspace_id),
-                    &req.file_attachments,
-                ) {
-                    Ok(files) => files,
-                    Err(err) => {
-                        return PeerRpcControlReply::err(err.status_code, err.code, err.message);
-                    }
-                };
-                let composed_content =
-                    crate::model::compose_prompt_with_file_paths(&req.message, &validated_files);
-                let normalized_refs =
-                    normalize_incoming_peer_references(req.references, &local_host_id);
-                let origin = SubmitOrigin::Delegation {
-                    request_id: meta
-                        .delegation_request_id
-                        .clone()
-                        .unwrap_or_else(|| format!("peer-send-{caller_host_id}-{now}")),
-                    parent_thread_id: caller_principal,
-                };
-                let submitted = if !validated_images.is_empty() {
-                    self.handle_submit_prompt_inner_with_image_verification(
-                        "SubmitMediaPrompt",
-                        meta.workspace_id.clone(),
-                        Some(meta.id.clone()),
-                        composed_content,
-                        meta.harness,
-                        meta.model_id.clone(),
-                        meta.thinking_level,
-                        origin,
-                        normalized_refs,
-                        req.annotations,
-                        validated_images,
-                        false,
-                        true,
-                        now,
-                    )
-                } else if req.annotations.is_empty() {
-                    self.handle_submit_prompt_inner(
-                        "SubmitPrompt",
-                        meta.workspace_id.clone(),
-                        Some(meta.id.clone()),
-                        composed_content,
-                        meta.harness,
-                        meta.model_id.clone(),
-                        meta.thinking_level,
-                        origin,
-                        normalized_refs,
-                        Vec::new(),
-                        Vec::new(),
-                        false,
-                        now,
-                    )
-                } else {
-                    self.handle_submit_prompt_inner(
-                        "SubmitAnnotatedPrompt",
-                        meta.workspace_id.clone(),
-                        Some(meta.id.clone()),
-                        composed_content,
-                        meta.harness,
-                        meta.model_id.clone(),
-                        meta.thinking_level,
-                        origin,
-                        normalized_refs,
-                        req.annotations,
-                        Vec::new(),
-                        false,
-                        now,
-                    )
-                };
-                if !submitted {
-                    return PeerRpcControlReply::err(
-                        400,
-                        "submit_rejected",
-                        "host rejected message submission (check model vision support or thread state)",
-                    );
-                }
-                let latest_seq = self
-                    .db
-                    .load_transcript_tail(&meta.id, 1)
-                    .ok()
-                    .and_then(|p| p.latest_seq);
-                PeerRpcControlReply::ok(serde_json::json!({
-                    "ok": true,
-                    "host_id": local_host_id,
-                    "thread_id": meta.id,
-                    "harness": meta.harness.code(),
-                    "latest_seq": latest_seq,
-                    "steered": req.steer,
-                }))
+                let mut no_reply = None;
+                self.handle_peer_thread_send_inner(ctx, params, &mut no_reply, now)
+                    .unwrap_or_else(|| {
+                        PeerRpcControlReply::err(
+                            500,
+                            "internal_error",
+                            "unexpected deferred reply without control channel",
+                        )
+                    })
             }
             METHOD_THREAD_CANCEL => {
                 let grant = match self.authorize_peer_request(
@@ -6973,6 +7094,14 @@ impl CoreWorker {
             }
         };
 
+        let capabilities_refresh_epoch = {
+            let entry = self
+                .capabilities_refresh_epoch
+                .entry(host.clone())
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();
         let expected_host = host.clone();
@@ -7039,6 +7168,7 @@ impl CoreWorker {
 
             let _ = tx.send(WorkerAsyncResult::PeerHostProbed {
                 host_id: host,
+                capabilities_refresh_epoch,
                 result: probe_res,
             });
         });
@@ -7047,6 +7177,7 @@ impl CoreWorker {
     pub(super) fn finish_peer_host_probed(
         &mut self,
         host_id: String,
+        capabilities_refresh_epoch: u64,
         result: Result<PeerHostProbeSuccess, PeerRpcError>,
     ) {
         let is_active = self
@@ -7071,7 +7202,17 @@ impl CoreWorker {
                     });
                 }
 
-                self.emit(CoreEvent::RemoteCapabilitiesLoaded(probe.capabilities));
+                let current_caps_epoch = self
+                    .capabilities_refresh_epoch
+                    .get(&host_id)
+                    .copied()
+                    .unwrap_or(0);
+                if capabilities_refresh_epoch >= current_caps_epoch {
+                    self.emit(CoreEvent::RemoteCapabilitiesLoaded {
+                        capabilities: probe.capabilities,
+                        refresh_epoch: capabilities_refresh_epoch,
+                    });
+                }
 
                 if let Some(threads_resp) = probe.threads_page {
                     let resp_host_id = threads_resp.host_id;

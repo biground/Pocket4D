@@ -179,6 +179,7 @@ impl WorkbenchShell {
                 host_id,
                 shared_workspace_id,
                 relative_path: (!relative_path.is_empty()).then_some(relative_path),
+                source: workbench_core::command::RemoteWorkspaceDirSource::RightPanel,
             });
         }
         cx.notify();
@@ -203,6 +204,7 @@ impl WorkbenchShell {
                 host_id,
                 shared_workspace_id,
                 relative_path: (!cur.is_empty()).then_some(cur),
+                source: workbench_core::command::RemoteWorkspaceDirSource::RightPanel,
             });
         }
         cx.notify();

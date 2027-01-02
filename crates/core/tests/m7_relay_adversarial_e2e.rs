@@ -1778,6 +1778,7 @@ fn dual_symmetric_nat_relay_only_full_bidirectional_closure_and_direct_fallback(
             shared_workspace_id: Some("sws-nat-b".into()),
             content: "Cross-host drag follow-up via relay".into(),
             references: vec![local_ref],
+            steer: false,
             draft_key: format!("remote:{}:{}", host_b.host_id, child_b),
             draft_version: 1,
             submission_id: "sub-m7-1".into(),

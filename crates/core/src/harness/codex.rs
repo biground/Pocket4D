@@ -3172,8 +3172,19 @@ impl CodexRpcHandle {
         expected_turn_id: &str,
         input: Vec<Value>,
     ) -> Result<TurnSteerResult, HarnessError> {
+        self.turn_steer_with_timeout(thread_id, expected_turn_id, input, DEFAULT_RPC_TIMEOUT)
+    }
+
+    /// Steers an in-progress turn with an explicit RPC timeout (`WO-211B` R4-P1-03).
+    pub fn turn_steer_with_timeout(
+        &self,
+        thread_id: &str,
+        expected_turn_id: &str,
+        input: Vec<Value>,
+        timeout: Duration,
+    ) -> Result<TurnSteerResult, HarnessError> {
         let params = build_turn_steer_params(thread_id, expected_turn_id, input)?;
-        let value = self.request("turn/steer", params, DEFAULT_RPC_TIMEOUT)?;
+        let value = self.request("turn/steer", params, timeout)?;
         Ok(parse_turn_steer_result(value))
     }
 
@@ -4040,8 +4051,19 @@ impl CodexClient {
         expected_turn_id: &str,
         input: Vec<Value>,
     ) -> Result<TurnSteerResult, HarnessError> {
+        self.turn_steer_with_timeout(thread_id, expected_turn_id, input, DEFAULT_RPC_TIMEOUT)
+    }
+
+    /// Steers an in-progress turn with an explicit RPC timeout (`WO-211B` R4-P1-03).
+    pub fn turn_steer_with_timeout(
+        &self,
+        thread_id: &str,
+        expected_turn_id: &str,
+        input: Vec<Value>,
+        timeout: Duration,
+    ) -> Result<TurnSteerResult, HarnessError> {
         let params = build_turn_steer_params(thread_id, expected_turn_id, input)?;
-        let value = self.request("turn/steer", params, DEFAULT_RPC_TIMEOUT)?;
+        let value = self.request("turn/steer", params, timeout)?;
         Ok(parse_turn_steer_result(value))
     }
 
