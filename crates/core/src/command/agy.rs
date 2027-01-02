@@ -1191,14 +1191,14 @@ impl CoreWorker {
             return false;
         }
 
-        let mut queued_events = Vec::new();
+        let mut pre_shutdown_events = Vec::new();
         if let Some(client) = self.agy_clients.get(local_tid) {
             let rx = client.event_receiver();
             while let Ok(ev) = rx.try_recv() {
-                queued_events.push(ev);
+                pre_shutdown_events.push(ev);
             }
         }
-        for ev in queued_events {
+        for ev in pre_shutdown_events {
             match &ev {
                 AgyEvent::SessionUpdate {
                     update: AgySessionUpdate::ConfigUpdate { .. },
@@ -1215,6 +1215,39 @@ impl CoreWorker {
 
         if !self.agy_clients.contains_key(local_tid) || is_busy(self) {
             return false;
+        }
+
+        // P1-R11-03: Shut down the idle client and join its reader thread BEFORE draining final
+        // independent events so the reader thread cannot enqueue any additional frames after the
+        // drain completes. Keep the client entry in `agy_clients` until final replay finishes so
+        // handlers (e.g. skip-permissions `ModeUpdate` guard) can still read client metadata.
+        let post_shutdown_events = if let Some(client) = self.agy_clients.get_mut(local_tid) {
+            // Do NOT send `session/close`: keep `native_session_id` intact so the next prompt or
+            // single-step update cleanly cold-resumes via `session/load`.
+            let (drained, _) = client.shutdown_and_join_reader(Duration::from_secs(2));
+            drained
+        } else {
+            return false;
+        };
+        for ev in post_shutdown_events {
+            match &ev {
+                AgyEvent::SessionUpdate {
+                    update: AgySessionUpdate::ConfigUpdate { .. },
+                    ..
+                } => continue,
+                AgyEvent::SessionUpdate {
+                    update: AgySessionUpdate::ModeUpdate { .. },
+                    ..
+                } if skip_mode_updates => continue,
+                // Filter out shutdown-induced transport closure and post-shutdown lifecycle events
+                // so recycling never emits spurious disconnect errors or unanswerable prompts.
+                AgyEvent::TransportClosed { .. }
+                | AgyEvent::PromptCompleted { .. }
+                | AgyEvent::PermissionRequested(_)
+                | AgyEvent::ElicitationRequested(_) => continue,
+                _ => {}
+            }
+            self.handle_agy_event(local_tid.to_string(), ev);
         }
 
         let harness = self
@@ -1234,12 +1267,7 @@ impl CoreWorker {
         self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
         self.agy_prompt_image_support.remove(local_tid);
         self.agy_lifecycles.remove(local_tid);
-        if let Some(mut client) = self.agy_clients.remove(local_tid) {
-            let _ = client.cancel_all_pending_server_requests();
-            // Do NOT send `session/close`: keep `native_session_id` intact so the next prompt or
-            // single-step update cleanly cold-resumes via `session/load`.
-            let _ = client.shutdown(Duration::from_secs(2));
-        }
+        self.agy_clients.remove(local_tid);
         true
     }
 

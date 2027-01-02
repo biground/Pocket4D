@@ -785,6 +785,45 @@ impl CoreWorker {
         }
     }
 
+    fn should_skip_local_live_acp_config_update(
+        &self,
+        thread_id: &str,
+        model_id: Option<&str>,
+        thinking_level: Option<ThinkingLevel>,
+        now: i64,
+    ) -> bool {
+        if self.has_active_agy_background_activity(thread_id, now) {
+            return true;
+        }
+        let has_recycle_blocker = self
+            .agy_clients
+            .get(thread_id)
+            .is_some_and(|c| c.pending_server_request_count() > 0)
+            || self
+                .agy_aborted_prompt_ids
+                .get(thread_id)
+                .is_some_and(|ids| !ids.is_empty())
+            || self
+                .agy_lifecycles
+                .get(thread_id)
+                .is_some_and(|q| q.queued_prompt_count() > 0)
+            || self
+                .agy_inflight_tools_by_wire_id
+                .get(thread_id)
+                .is_some_and(|tools| !tools.is_empty());
+        if !has_recycle_blocker {
+            return false;
+        }
+        (model_id.is_some() && thinking_level.is_some())
+            || self.would_send_multi_step_agy_config_rpcs(
+                thread_id,
+                model_id,
+                thinking_level,
+                false,
+                false,
+            )
+    }
+
     /// Applies per-thread `model_id` / `thinking_level` updates to an individual thread row (and
     /// idle live Pi/Agy session if attached) without ever mutating global local harness defaults.
     pub(super) fn apply_thread_config_update(
@@ -795,7 +834,13 @@ impl CoreWorker {
         now: i64,
     ) -> Result<Option<CoreEvent>, String> {
         let will_update_config = model_id.is_some() || thinking_level.is_some();
-        let _suppress_config_guard = will_update_config
+        let will_skip_live_acp = self.should_skip_local_live_acp_config_update(
+            thread_id,
+            model_id.as_deref(),
+            thinking_level,
+            now,
+        );
+        let _suppress_config_guard = (will_update_config && !will_skip_live_acp)
             .then(|| {
                 self.agy_clients
                     .get(thread_id)
@@ -806,7 +851,10 @@ impl CoreWorker {
             thread_id,
             model_id.clone(),
             thinking_level,
-            ApplyThreadConfigOptions::default(),
+            ApplyThreadConfigOptions {
+                skip_live_acp_when_unrecyclable: true,
+                ..ApplyThreadConfigOptions::default()
+            },
             now,
         )?;
         // P1-R10-05: Keep local multi-step ACP config updates in parity with remote
@@ -904,6 +952,13 @@ impl CoreWorker {
                 .any(|p| p.local_thread_id == thread_id);
             let has_active_agy_foreground =
                 self.active_agy_turns.contains_key(thread_id) || has_pending_agy_interaction;
+            let skip_live_acp_for_local_unrecyclable = options.skip_live_acp_when_unrecyclable
+                && self.should_skip_local_live_acp_config_update(
+                    thread_id,
+                    model_id.as_deref(),
+                    thinking_level,
+                    now,
+                );
             if is_acp_thread {
                 if has_active_agy_foreground {
                     // P1-R6-01 (Path A): Under strict model confirmation, NEVER silently skip ACP
@@ -920,6 +975,12 @@ impl CoreWorker {
                             self.acp_harness_for_thread(thread_id, now).label()
                         ));
                     }
+                } else if skip_live_acp_for_local_unrecyclable {
+                    // P1-R11-04: Local config updates while background activity (or another
+                    // recycle blocker on a multi-step update) is active skip live ACP RPCs and
+                    // client teardown just like active foreground turns — persist to SQLite only
+                    // so background work stays alive and no unisolatable intermediate
+                    // notifications are emitted.
                 } else {
                     let next_model = model_id
                         .as_deref()

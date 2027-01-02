@@ -1861,6 +1861,10 @@ pub(super) struct ApplyThreadConfigOptions {
     /// Defers writing `model_id`/`thinking_level` to SQLite so the caller can commit all fields
     /// in one atomic `IMMEDIATE` SQLite transaction (`P1-R6-04`, `P1-R7-05`).
     pub defer_db_write: bool,
+    /// Skips live ACP config RPCs (and cross-family resets) on local config updates when active
+    /// background activity or another recycle blocker prevents safe post-commit idle recycling,
+    /// persisting only to SQLite just like active foreground turns (`P1-R11-04`).
+    pub skip_live_acp_when_unrecyclable: bool,
     /// Options forwarded to `apply_agy_config_overrides_with_options`.
     pub agy_overrides: AgyConfigOverrideOptions,
 }

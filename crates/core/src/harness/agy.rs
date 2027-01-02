@@ -1848,6 +1848,9 @@ pub struct AgyClient {
     /// Scoped suppression counter for asynchronous `session/update(current_mode_update)`
     /// notifications during synchronous `session/set_mode` updates (`P1-R7-02`, `P1-R8-03`).
     suppress_mode_updates: Arc<AtomicUsize>,
+    /// Set by [`AgyClient::shutdown_and_join_reader`] so the reader loop does not synthesize a
+    /// spurious `TransportClosed` event when an idle client is intentionally recycled (`P1-R11-03`).
+    suppress_transport_closed: Arc<std::sync::atomic::AtomicBool>,
     next_id: AtomicI64,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     reader_thread: Option<JoinHandle<()>>,
@@ -1943,6 +1946,7 @@ impl AgyClient {
         let active_session_load_rpc_id = Arc::new(AtomicI64::new(0));
         let suppress_config_updates = Arc::new(AtomicUsize::new(0));
         let suppress_mode_updates = Arc::new(AtomicUsize::new(0));
+        let suppress_transport_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
 
         let stderr_thread = stderr.map(|err_stream| {
@@ -1999,6 +2003,7 @@ impl AgyClient {
         let reader_active_load_id = Arc::clone(&active_session_load_rpc_id);
         let reader_suppress_config_updates = Arc::clone(&suppress_config_updates);
         let reader_suppress_mode_updates = Arc::clone(&suppress_mode_updates);
+        let reader_suppress_transport_closed = Arc::clone(&suppress_transport_closed);
         let reader_writer_tx = writer_tx.clone();
         let reader_stderr = Arc::clone(&stderr_lines);
         let reader_thread = thread::Builder::new()
@@ -2012,6 +2017,7 @@ impl AgyClient {
                     reader_active_load_id,
                     reader_suppress_config_updates,
                     reader_suppress_mode_updates,
+                    reader_suppress_transport_closed,
                     reader_writer_tx,
                     event_tx,
                     reader_stderr,
@@ -2044,6 +2050,7 @@ impl AgyClient {
             active_session_load_rpc_id,
             suppress_config_updates,
             suppress_mode_updates,
+            suppress_transport_closed,
             next_id: AtomicI64::new(1),
             stderr_lines,
             reader_thread: Some(reader_thread),
@@ -2892,7 +2899,30 @@ impl AgyClient {
     /// Windows Job Object termination if needed, verifies zero surviving PIDs, and joins all
     /// stdio threads without risking writer join deadlock.
     pub fn shutdown(&mut self, timeout: Duration) -> Result<(), HarnessError> {
-        drop(self.stop_reader.take());
+        let (_, res) = self.shutdown_inner(timeout, false);
+        res
+    }
+
+    /// Gracefully shuts down the client, joins the reader thread completely so zero new frames
+    /// can ever be pushed into `event_rx`, suppresses shutdown-induced `TransportClosed` emission,
+    /// and returns every remaining buffered event in strict FIFO order (`P1-R11-03`).
+    pub fn shutdown_and_join_reader(
+        &mut self,
+        timeout: Duration,
+    ) -> (Vec<AgyEvent>, Result<(), HarnessError>) {
+        self.suppress_transport_closed
+            .store(true, Ordering::Release);
+        self.shutdown_inner(timeout, true)
+    }
+
+    fn shutdown_inner(
+        &mut self,
+        timeout: Duration,
+        drain_reader_events: bool,
+    ) -> (Vec<AgyEvent>, Result<(), HarnessError>) {
+        if !drain_reader_events {
+            drop(self.stop_reader.take());
+        }
         let _ = self.cancel_all_pending_server_requests();
         if let Some(tx) = self.writer_tx.take() {
             let _ = tx.send_timeout(WriterCommand::Shutdown, Duration::from_millis(50));
@@ -2931,17 +2961,53 @@ impl AgyClient {
         if let Some(handle) = self.writer_thread.take() {
             let _ = handle.join();
         }
-        if let Some(handle) = self.reader_thread.take() {
+        let mut drained = Vec::new();
+        if drain_reader_events {
+            // Drain continuously while waiting for the reader thread to exit so a burst of
+            // last-window frames can never fill the bounded channel and stall the reader thread.
+            let reader_deadline = Instant::now() + timeout;
+            loop {
+                while let Ok(ev) = self.event_rx.try_recv() {
+                    drained.push(ev);
+                }
+                if self
+                    .reader_thread
+                    .as_ref()
+                    .is_none_or(JoinHandle::is_finished)
+                {
+                    break;
+                }
+                if Instant::now() >= reader_deadline {
+                    drop(self.stop_reader.take());
+                    break;
+                }
+                match self.event_rx.recv_timeout(Duration::from_millis(5)) {
+                    Ok(ev) => drained.push(ev),
+                    Err(flume::RecvTimeoutError::Timeout) => {}
+                    Err(flume::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            if let Some(handle) = self.reader_thread.take() {
+                let _ = handle.join();
+            }
+            // Reader thread is now 100% exited and `event_tx` is dropped; drain every remaining
+            // buffered event in FIFO order.
+            while let Ok(ev) = self.event_rx.try_recv() {
+                drained.push(ev);
+            }
+            drop(self.stop_reader.take());
+        } else if let Some(handle) = self.reader_thread.take() {
             let _ = handle.join();
         }
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }
 
-        match proc_err {
+        let res = match proc_err {
             Some(err) => Err(err),
             None => Ok(()),
-        }
+        };
+        (drained, res)
     }
 }
 
@@ -3135,6 +3201,7 @@ fn run_reader_loop<R: Read>(
     active_session_load_rpc_id: Arc<AtomicI64>,
     suppress_config_updates: Arc<AtomicUsize>,
     suppress_mode_updates: Arc<AtomicUsize>,
+    suppress_transport_closed: Arc<std::sync::atomic::AtomicBool>,
     writer_tx: Sender<WriterCommand>,
     event_tx: super::ReaderEvents<AgyEvent>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
@@ -3184,14 +3251,16 @@ fn run_reader_loop<R: Read>(
     if let Ok(mut map) = pending_server_requests.lock() {
         map.clear();
     }
-    let recent_stderr = stderr_lines
-        .lock()
-        .map(|g| g.iter().cloned().collect())
-        .unwrap_or_default();
-    event_tx.send(AgyEvent::TransportClosed {
-        reason: close_reason,
-        recent_stderr,
-    });
+    if !suppress_transport_closed.load(Ordering::Acquire) {
+        let recent_stderr = stderr_lines
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
+        event_tx.send(AgyEvent::TransportClosed {
+            reason: close_reason,
+            recent_stderr,
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

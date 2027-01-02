@@ -1902,18 +1902,47 @@ impl CoreWorker {
                             }
                         }
                     }
-                    // P1-R10-01: Execute deferred `session_set_mode(default)` for skip-permissions
-                    // cold-resume ONLY AFTER the pre-mutation 409 guard passes and suppression
-                    // guards are active.
-                    if ensure.needs_reset_to_default_for_skip
-                        && let Some(client) = self.agy_clients.get(&meta.id)
-                    {
-                        sent_live_acp_mutation = true;
-                        if let Ok(reset_outcome) = client
-                            .session_set_mode(&ensure.session_id, crate::model::AGY_MODE_DEFAULT)
-                            && reset_outcome.used_config_option_fallback
-                        {
-                            total_config_rpc_count += 1;
+                    // P1-R10-01 / P1-R11-01: Execute deferred `session_set_mode(default)` for
+                    // skip-permissions cold-resume ONLY AFTER the pre-mutation 409 guard passes
+                    // and suppression guards are active. Any failure MUST roll back immediately
+                    // instead of swallowing the error and proceeding to commit.
+                    if ensure.needs_reset_to_default_for_skip {
+                        if self.agy_clients.contains_key(&meta.id) {
+                            sent_live_acp_mutation = true;
+                        }
+                        let reset_res = self
+                            .agy_clients
+                            .get(&meta.id)
+                            .ok_or_else(|| {
+                                HarnessError::new(format!(
+                                    "{} ACP 会话进程未就绪",
+                                    meta.harness.label()
+                                ))
+                            })
+                            .and_then(|client| {
+                                client.session_set_mode(
+                                    &ensure.session_id,
+                                    crate::model::AGY_MODE_DEFAULT,
+                                )
+                            });
+                        match reset_res {
+                            Ok(reset_outcome) => {
+                                if reset_outcome.used_config_option_fallback {
+                                    total_config_rpc_count += 1;
+                                }
+                            }
+                            Err(err) => {
+                                rollback_acp_on_failure(
+                                    self,
+                                    ensure.spawned_new_client,
+                                    sent_live_acp_mutation,
+                                );
+                                return PeerRpcControlReply::err(
+                                    400,
+                                    "config_update_failed",
+                                    err.message,
+                                );
+                            }
                         }
                     }
                     if self.agy_clients.contains_key(&meta.id) {
@@ -1972,6 +2001,7 @@ impl CoreWorker {
                         forbid_immediate_family_reset: true,
                         defer_model_family_reset: acp_mode_guard.is_none(),
                         defer_db_write: true,
+                        skip_live_acp_when_unrecyclable: false,
                         agy_overrides: AgyConfigOverrideOptions {
                             defer_catalog_emit: true,
                             require_confirmed_model_switch: explicit_target_model.is_some(),
@@ -2098,7 +2128,19 @@ impl CoreWorker {
                     if has_pending_bidir || has_active_background {
                         let spawned_new =
                             acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
-                        rollback_acp_on_failure(self, spawned_new, sent_live_acp_mutation);
+                        // P1-R11-02: When active background work appeared mid-flight on an
+                        // existing REUSED client (`!spawned_new`), NEVER tear down the client or
+                        // clear its background trackers / wake observers — only restore in-memory
+                        // snapshots (SQLite is untouched) and return 409. Tear down only if this
+                        // request spawned a fresh temp client (`spawned_new == true`) or when
+                        // rejecting solely due to pending bidirectional interactions without
+                        // active background activity.
+                        let teardown_live_client = if has_active_background {
+                            spawned_new
+                        } else {
+                            sent_live_acp_mutation
+                        };
+                        rollback_acp_on_failure(self, spawned_new, teardown_live_client);
                         return PeerRpcControlReply::err(
                             409,
                             "config_update_failed",

@@ -11592,6 +11592,7 @@ fn wo211a_p1_r10_05_local_multi_step_config_update_recycles_idle_client_and_bloc
         thought: String,
         sid: String,
         spawn_bg_on_next_prompt: bool,
+        set_config_calls: Vec<(String, String)>,
         closed_sessions: Vec<String>,
     }
 
@@ -11600,6 +11601,7 @@ fn wo211a_p1_r10_05_local_multi_step_config_update_recycles_idle_client_and_bloc
         thought: "medium".to_string(),
         sid: String::new(),
         spawn_bg_on_next_prompt: false,
+        set_config_calls: Vec::new(),
         closed_sessions: Vec::new(),
     }));
     let delay_step1_and_emit_mode = Arc::new(AtomicBool::new(false));
@@ -11757,6 +11759,7 @@ fn wo211a_p1_r10_05_local_multi_step_config_update_recycles_idle_client_and_bloc
                         let val = params["value"].as_str().unwrap_or("");
                         let (m, t, sid) = {
                             let mut st = state.lock().unwrap();
+                            st.set_config_calls.push((cfg.to_string(), val.to_string()));
                             if cfg == "model" {
                                 st.model = val.to_string();
                             } else if cfg == "thought_level" {
@@ -12041,8 +12044,10 @@ fn wo211a_p1_r10_05_local_multi_step_config_update_recycles_idle_client_and_bloc
         Some("high")
     );
 
-    // Part B: Local multi-step update while a background task is active MUST NOT kill/recycle
-    // the live ACP client.
+    // Part B (P1-R10-05 + P1-R11-04): Local multi-step update while a background task is active
+    // MUST skip live ACP config RPCs BEFORE sending them (persist to SQLite only), keep the
+    // live client & background task intact, emit zero unisolatable late step-1 notifications,
+    // and strictly preserve SQLite `Pro + Medium` even with delayed notifications armed.
     shared_state.lock().unwrap().spawn_bg_on_next_prompt = true;
     handle
         .try_send(UiCommand::SubmitPrompt {
@@ -12067,6 +12072,12 @@ fn wo211a_p1_r10_05_local_multi_step_config_update_recycles_idle_client_and_bloc
     });
     assert!(handle.test_has_live_agy_client(&tid));
     assert_eq!(handle.test_agy_background_counts(&tid).0, 1);
+    while handle.recv_event_timeout(Duration::from_millis(60)).is_some() {}
+    shared_state.lock().unwrap().set_config_calls.clear();
+    // Arm delayed step-1 notifications again: if live multi-step RPCs were erroneously sent
+    // while background work is active, a late step-1 notification would arrive and regress
+    // SQLite back to `(Pro, High)` because the client cannot be recycled.
+    delay_step1_and_emit_mode.store(true, Ordering::Release);
 
     handle
         .try_send(UiCommand::UpdateThreadConfig {
@@ -12088,16 +12099,1224 @@ fn wo211a_p1_r10_05_local_multi_step_config_update_recycles_idle_client_and_bloc
         }
         _ => None,
     });
+    let mut part_b_regressed_events = Vec::new();
+    let part_b_wait = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < part_b_wait {
+        if let Some(seq) = handle.recv_event_timeout(Duration::from_millis(60))
+            && let CoreEvent::ThreadConfigUpdated {
+                thread_id,
+                model_id,
+                thinking_level,
+            } = seq.event
+            && thread_id == tid
+            && (model_id.as_deref() != Some("gemini-3-pro")
+                || thinking_level != Some(ThinkingLevel::Medium))
+        {
+            part_b_regressed_events.push((model_id, thinking_level));
+        }
+    }
+    assert!(
+        part_b_regressed_events.is_empty(),
+        "P1-R11-04: zero late-notification regression events allowed during active background: {part_b_regressed_events:?}"
+    );
+    assert!(
+        late_step1_rx.try_recv().is_err(),
+        "P1-R11-04: delayed step-1 notification MUST NEVER have been armed/sent because live RPCs were skipped"
+    );
+    assert!(
+        shared_state.lock().unwrap().set_config_calls.is_empty(),
+        "P1-R11-04: local update during active background MUST send 0 live session/set_config_option RPCs, got {:?}",
+        shared_state.lock().unwrap().set_config_calls
+    );
     assert!(
         handle.test_has_live_agy_client(&tid),
-        "P1-R10-05: local multi-step update MUST NOT kill/recycle client while background task runs"
+        "P1-R10-05/P1-R11-04: local multi-step update MUST NOT kill/recycle client while background task runs"
     );
     assert_eq!(
         handle.test_agy_background_counts(&tid).0,
         1,
-        "P1-R10-05: active background task tracker MUST remain intact on local update"
+        "P1-R10-05/P1-R11-04: active background task tracker MUST remain intact on local update"
+    );
+    let meta_b = db
+        .get_thread_metadata(&tid, unix_epoch_ms())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        meta_b.model_id.as_deref(),
+        Some("gemini-3-pro"),
+        "P1-R11-04: SQLite model_id MUST stay gemini-3-pro"
+    );
+    assert_eq!(
+        meta_b.thinking_level,
+        Some(ThinkingLevel::Medium),
+        "P1-R11-04: SQLite thinking_level MUST stay Medium and never be overwritten by late step-1 notification"
     );
 
     handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo211a_p1_r11_01_deferred_default_mode_reset_error_rolls_back_without_false_commit() {
+    let dir = wo211a_temp_dir("p1-r11-01-default-reset-err");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    #[derive(Default)]
+    struct R11ResetErrMockState {
+        model: String,
+        thought: String,
+        mode: String,
+        fail_default_mode_reset: bool,
+        set_mode_calls: Vec<String>,
+        set_config_calls: Vec<(String, String)>,
+    }
+
+    let sess_seq = Arc::new(AtomicU64::new(1));
+    let shared_state = Arc::new(Mutex::new(R11ResetErrMockState {
+        model: "gemini-3-pro".to_string(),
+        thought: "medium".to_string(),
+        mode: "plan".to_string(),
+        fail_default_mode_reset: false,
+        set_mode_calls: Vec::new(),
+        set_config_calls: Vec::new(),
+    }));
+    let state_ref = Arc::clone(&shared_state);
+
+    let make_opts = |m: &str, t: &str| {
+        json!([
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": m,
+                "options": [
+                    { "value": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                    { "value": "gemini-3-flash", "name": "Gemini 3 Flash" }
+                ]
+            },
+            {
+                "id": "thought_level",
+                "name": "Thought Level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": t,
+                "options": [
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" }
+                ]
+            }
+        ])
+    };
+
+    let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let seq = Arc::clone(&sess_seq);
+        let state = Arc::clone(&state_ref);
+        let launched_skip = req.require_skip_permissions;
+        let (c2s_read, c2s_write) = std::io::pipe().expect("r11-01 c2s pipe");
+        let (s2c_read, s2c_write) = std::io::pipe().expect("r11-01 s2c pipe");
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    line.clear();
+                    continue;
+                };
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let params = msg.get("params").cloned().unwrap_or(serde_json::Value::Null);
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "wo211a-r11-01-mock", "version": "1.11.0" },
+                                "agentCapabilities": {
+                                    "loadSession": true,
+                                    "sessionCapabilities": { "load": {}, "fork": {}, "close": {} }
+                                }
+                            }
+                        }),
+                    ),
+                    "session/new" => {
+                        let n = seq.fetch_add(1, Ordering::SeqCst);
+                        let sid = format!("agy-r11-01-sess-{n}");
+                        let (m, t, mode) = {
+                            let st = state.lock().unwrap();
+                            (st.model.clone(), st.thought.clone(), st.mode.clone())
+                        };
+                        send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": {
+                                    "sessionId": sid,
+                                    "models": {
+                                        "currentModelId": m,
+                                        "availableModels": [
+                                            { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                            { "modelId": "gemini-3-flash", "name": "Gemini 3 Flash" }
+                                        ]
+                                    },
+                                    "modes": {
+                                        "currentModeId": mode,
+                                        "availableModes": [
+                                            { "id": "default", "name": "Default" },
+                                            { "id": "plan", "name": "Plan" }
+                                        ]
+                                    },
+                                    "configOptions": make_opts(&m, &t)
+                                }
+                            }),
+                        );
+                    }
+                    "session/load" => {
+                        let req_sid = params["sessionId"]
+                            .as_str()
+                            .unwrap_or("agy-r11-01-loaded")
+                            .to_string();
+                        let (m, t, mode) = {
+                            let st = state.lock().unwrap();
+                            (st.model.clone(), st.thought.clone(), st.mode.clone())
+                        };
+                        send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": {
+                                    "sessionId": req_sid,
+                                    "models": {
+                                        "currentModelId": m,
+                                        "availableModels": [
+                                            { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                            { "modelId": "gemini-3-flash", "name": "Gemini 3 Flash" }
+                                        ]
+                                    },
+                                    "modes": {
+                                        "currentModeId": mode,
+                                        "availableModes": [
+                                            { "id": "default", "name": "Default" },
+                                            { "id": "plan", "name": "Plan" }
+                                        ]
+                                    },
+                                    "configOptions": make_opts(&m, &t)
+                                }
+                            }),
+                        );
+                    }
+                    "session/set_mode" => {
+                        let mode = params["modeId"].as_str().unwrap_or("default").to_string();
+                        let should_fail = {
+                            let mut st = state.lock().unwrap();
+                            st.set_mode_calls.push(mode.clone());
+                            st.fail_default_mode_reset
+                                && mode == crate::model::AGY_MODE_DEFAULT
+                        };
+                        if should_fail {
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.unwrap(),
+                                    "error": {
+                                        "code": -32000,
+                                        "message": "deferred default mode reset failed"
+                                    }
+                                }),
+                            );
+                        } else {
+                            state.lock().unwrap().mode = mode;
+                            send(
+                                &mut w,
+                                json!({ "jsonrpc": "2.0", "id": id.unwrap(), "result": {} }),
+                            );
+                        }
+                    }
+                    "session/set_config_option" => {
+                        let cfg = params["configId"].as_str().unwrap_or("");
+                        let val = params["value"].as_str().unwrap_or("");
+                        let (m, t) = {
+                            let mut st = state.lock().unwrap();
+                            st.set_config_calls.push((cfg.to_string(), val.to_string()));
+                            if cfg == "model" {
+                                st.model = val.to_string();
+                            } else if cfg == "thought_level" {
+                                st.thought = val.to_string();
+                            }
+                            (st.model.clone(), st.thought.clone())
+                        };
+                        send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": { "configOptions": make_opts(&m, &t) }
+                            }),
+                        );
+                    }
+                    "session/prompt" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": { "stopReason": "end_turn" }
+                        }),
+                    ),
+                    _ => {
+                        if let Some(id_val) = id {
+                            send(
+                                &mut w,
+                                json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }),
+                            );
+                        }
+                    }
+                }
+                line.clear();
+            }
+        });
+        Ok(AgyClient::from_io_with_skip_permissions(
+            s2c_read,
+            c2s_write,
+            launched_skip,
+        ))
+    });
+
+    let server = spawn_peer_node_with_factories(&dir, "srv-r11-01", None, Some(factory));
+    let client = spawn_peer_node(&dir, "cli-r11-01", None);
+    mutually_pair(&server, &client);
+    let (_, sws_id) = open_shared_workspace(&server, &dir.join("ws-r11-01"), "sws-r11-01");
+    set_peer_grant(&server, &client.host_id, PeerCapabilities::all());
+
+    let tid = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.create_thread(&RemoteCreateThreadParams {
+            shared_workspace_id: sws_id.clone(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-3-pro".into()),
+            thinking_level: Some(ThinkingLevel::Medium),
+            first_prompt: "seed plan session for r11-01".into(),
+            client_op_id: None,
+            references: Vec::new(),
+            annotations: Vec::new(),
+            creation_intent: Some("interactive".into()),
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+            permission_mode: Some("plan".into()),
+        })
+        .await
+        .expect("create seeded plan thread")
+        .thread_id
+    });
+    recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadStateUpdated {
+            thread_id,
+            state: crate::model::ThreadRunState::Completed,
+            ..
+        } if thread_id == tid => Some(()),
+        _ => None,
+    });
+    server.handle.test_shutdown_agy_client_for_cold_resume(&tid);
+    assert!(!server.handle.test_has_live_agy_client(&tid));
+    let prev_mem_mode = server.handle.test_agy_current_mode(&tid);
+    while server.handle.recv_event_timeout(Duration::from_millis(80)).is_some() {}
+
+    let db = WorkbenchDb::open(&server.db_path).expect("open db");
+    let journal_before = query_journal_event_types(&db, &tid);
+    {
+        let mut st = shared_state.lock().unwrap();
+        st.mode = "plan".to_string();
+        st.fail_default_mode_reset = true;
+        st.set_mode_calls.clear();
+        st.set_config_calls.clear();
+    }
+
+    // Cold-resume into `dangerously-skip-permissions` when `session/load` reports `plan` with
+    // zero bidirectional requests, and the deferred `session/set_mode("default")` returns a
+    // JSON-RPC error: MUST fail explicitly, roll back, leave SQLite & memory untouched, and
+    // emit ZERO `SessionModeUpdated` / `ThreadConfigUpdated` false-success events.
+    let err = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: Some("gemini-3-flash".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: Some(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.into()),
+        })
+        .await
+        .expect_err("deferred session/set_mode(default) error MUST NOT be swallowed")
+    });
+    assert_eq!(err.status_code, 400, "P1-R11-01: expected 400, got {err:?}");
+    assert_eq!(err.code, "config_update_failed");
+    assert!(
+        err.message.contains("deferred default mode reset failed"),
+        "P1-R11-01: error message should carry RPC error, got: {}",
+        err.message
+    );
+    assert!(
+        !server.handle.test_has_live_agy_client(&tid),
+        "P1-R11-01: failed deferred default reset MUST roll back newly spawned cold-resume client"
+    );
+
+    let mut spurious_events = Vec::new();
+    let drain_until = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < drain_until {
+        if let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(50)) {
+            match seq.event {
+                CoreEvent::SessionModeUpdated { thread_id, mode_id } if thread_id == tid => {
+                    spurious_events.push(format!("SessionModeUpdated({mode_id})"));
+                }
+                CoreEvent::ThreadConfigUpdated { thread_id, .. } if thread_id == tid => {
+                    spurious_events.push("ThreadConfigUpdated".to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        spurious_events.is_empty(),
+        "P1-R11-01: MUST emit 0 false-success events after deferred default reset error: {spurious_events:?}"
+    );
+    {
+        let st = shared_state.lock().unwrap();
+        assert_eq!(
+            st.set_mode_calls,
+            vec!["default".to_string()],
+            "P1-R11-01: must abort right after session/set_mode(default) fails"
+        );
+        assert!(
+            st.set_config_calls.is_empty(),
+            "P1-R11-01: must NOT proceed to session/set_config_option after default reset fails: {:?}",
+            st.set_config_calls
+        );
+    }
+    assert_eq!(
+        server.handle.test_agy_current_mode(&tid),
+        prev_mem_mode,
+        "P1-R11-01: in-memory mode snapshot MUST remain unchanged"
+    );
+    let meta = db
+        .get_thread_metadata(&tid, unix_epoch_ms())
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.permission_mode.as_deref(), Some("plan"));
+    assert_eq!(meta.model_id.as_deref(), Some("gemini-3-pro"));
+    assert_eq!(meta.thinking_level, Some(ThinkingLevel::Medium));
+    assert_eq!(query_journal_event_types(&db, &tid), journal_before);
+
+    client.handle.shutdown_sync();
+    server.handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo211a_p1_r11_02_mid_flight_background_409_preserves_reused_client_and_trackers() {
+    let dir = wo211a_temp_dir("p1-r11-02-midflight-bg-409-keepalive");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    struct SwitchableNativeReader {
+        running: Arc<AtomicBool>,
+    }
+
+    impl crate::harness::agy_background::AgyNativeStateReader for SwitchableNativeReader {
+        fn read_conversation_status(
+            &self,
+            _native_session_id: &str,
+        ) -> crate::harness::agy_background::AgyNativeStatus {
+            if self.running.load(Ordering::Acquire) {
+                crate::harness::agy_background::AgyNativeStatus::Running
+            } else {
+                crate::harness::agy_background::AgyNativeStatus::Idle
+            }
+        }
+
+        fn read_subagent_status(
+            &self,
+            _parent_session_id: &str,
+            _subagent_id: &str,
+        ) -> crate::harness::agy_background::AgyNativeSubagentStatus {
+            crate::harness::agy_background::AgyNativeSubagentStatus::Unknown
+        }
+
+        fn read_session_fingerprint(&self, _native_session_id: &str) -> Option<String> {
+            None
+        }
+
+        fn read_task_log_delta(
+            &self,
+            _native_session_id: &str,
+            _task_number: &str,
+            _offset: u64,
+        ) -> Option<(String, u64)> {
+            None
+        }
+
+        fn read_transcript_snapshot(
+            &self,
+            _native_session_id: &str,
+        ) -> Option<crate::harness::agy_background::AgyNativeTranscriptSnapshot> {
+            None
+        }
+    }
+
+    #[derive(Default)]
+    struct R11MidflightBgMockState {
+        model: String,
+        thought: String,
+        sid: String,
+        arm_midflight_bg: bool,
+        closed_sessions: Vec<String>,
+    }
+
+    let native_running = Arc::new(AtomicBool::new(false));
+    let reader: Arc<dyn crate::harness::agy_background::AgyNativeStateReader> =
+        Arc::new(SwitchableNativeReader {
+            running: Arc::clone(&native_running),
+        });
+    let shared_state = Arc::new(Mutex::new(R11MidflightBgMockState {
+        model: "gemini-3-pro".to_string(),
+        thought: "medium".to_string(),
+        sid: String::new(),
+        arm_midflight_bg: false,
+        closed_sessions: Vec::new(),
+    }));
+
+    let state_ref = Arc::clone(&shared_state);
+    let native_running_ref = Arc::clone(&native_running);
+
+    let make_opts = |m: &str, t: &str| {
+        json!([
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": m,
+                "options": [
+                    { "value": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                    { "value": "gemini-3-flash", "name": "Gemini 3 Flash" }
+                ]
+            },
+            {
+                "id": "thought_level",
+                "name": "Thought Level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": t,
+                "options": [
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" }
+                ]
+            }
+        ])
+    };
+
+    let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let state = Arc::clone(&state_ref);
+        let native_flag = Arc::clone(&native_running_ref);
+        let launched_skip = req.require_skip_permissions;
+        let (c2s_read, c2s_write) = std::io::pipe().expect("r11-02 c2s pipe");
+        let (s2c_read, s2c_write) = std::io::pipe().expect("r11-02 s2c pipe");
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    line.clear();
+                    continue;
+                };
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let params = msg.get("params").cloned().unwrap_or(serde_json::Value::Null);
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "wo211a-r11-02-mock", "version": "1.11.0" },
+                                "agentCapabilities": {
+                                    "loadSession": true,
+                                    "sessionCapabilities": { "load": {}, "fork": {}, "close": {} }
+                                }
+                            }
+                        }),
+                    ),
+                    "session/new" => {
+                        let sid = "agy-r11-02-reused-sess-1".to_string();
+                        let (m, t) = {
+                            let mut st = state.lock().unwrap();
+                            st.sid = sid.clone();
+                            (st.model.clone(), st.thought.clone())
+                        };
+                        send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": {
+                                    "sessionId": sid,
+                                    "models": {
+                                        "currentModelId": m,
+                                        "availableModels": [
+                                            { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                            { "modelId": "gemini-3-flash", "name": "Gemini 3 Flash" }
+                                        ]
+                                    },
+                                    "modes": {
+                                        "currentModeId": "default",
+                                        "availableModes": [
+                                            { "id": "default", "name": "Default" },
+                                            { "id": "plan", "name": "Plan" }
+                                        ]
+                                    },
+                                    "configOptions": make_opts(&m, &t)
+                                }
+                            }),
+                        );
+                    }
+                    "session/set_config_option" => {
+                        let cfg = params["configId"].as_str().unwrap_or("");
+                        let val = params["value"].as_str().unwrap_or("");
+                        let (m, t, sid, trigger_bg) = {
+                            let mut st = state.lock().unwrap();
+                            if cfg == "model" {
+                                st.model = val.to_string();
+                            } else if cfg == "thought_level" {
+                                st.thought = val.to_string();
+                            }
+                            let trigger = cfg == "thought_level" && st.arm_midflight_bg;
+                            if trigger {
+                                st.arm_midflight_bg = false;
+                            }
+                            (st.model.clone(), st.thought.clone(), st.sid.clone(), trigger)
+                        };
+                        if trigger_bg {
+                            // Native session transitions to RUNNING mid-flight during step 2, and
+                            // emits an idle background task + wake thought on the live reused client.
+                            native_flag.store(true, Ordering::Release);
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "update": {
+                                            "sessionUpdate": "tool_call",
+                                            "toolCallId": "tc-r11-02-bg",
+                                            "name": "run_command",
+                                            "kind": "execute",
+                                            "status": "completed",
+                                            "rawInput": { "CommandLine": "cargo test --bg" },
+                                            "rawOutput": format!(
+                                                "Tool is running as a background task with task id: {sid}/task-1"
+                                            )
+                                        }
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "update": {
+                                            "sessionUpdate": "agent_thought_chunk",
+                                            "content": { "type": "text", "text": "background monitor active" }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": { "configOptions": make_opts(&m, &t) }
+                            }),
+                        );
+                    }
+                    "session/close" => {
+                        state
+                            .lock()
+                            .unwrap()
+                            .closed_sessions
+                            .push(params["sessionId"].as_str().unwrap_or("").to_string());
+                        if let Some(id_val) = id {
+                            send(
+                                &mut w,
+                                json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }),
+                            );
+                        }
+                    }
+                    "session/prompt" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": { "stopReason": "end_turn" }
+                        }),
+                    ),
+                    _ => {
+                        if let Some(id_val) = id {
+                            send(
+                                &mut w,
+                                json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }),
+                            );
+                        }
+                    }
+                }
+                line.clear();
+            }
+        });
+        Ok(AgyClient::from_io_with_skip_permissions(
+            s2c_read,
+            c2s_write,
+            launched_skip,
+        ))
+    });
+
+    let srv_dir = dir.join("srv-r11-02");
+    std::fs::create_dir_all(&srv_dir).unwrap();
+    let srv_identity_dir = srv_dir.join("peer_identity");
+    let srv_db_path = srv_dir.join("srv-r11-02.sqlite");
+    let srv_cfg = CoreRuntimeConfig::default()
+        .with_control_pipe(false)
+        .with_os_scheduler_sync(false)
+        .with_publish_schedule_endpoint(false)
+        .with_managed_skill_sync(false)
+        .with_managed_pi_extension(false)
+        .with_peer_identity_dir(Some(srv_identity_dir.clone()))
+        .with_peer_listen_addr(
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            true,
+        );
+    let srv_handle = CoreRuntime::spawn_file_with_all_factories_and_agy_reader(
+        srv_db_path.clone(),
+        srv_cfg,
+        None,
+        None,
+        Some(factory),
+        Some(reader),
+    );
+    let (srv_host_id, srv_listen_addr) =
+        recv_matching(&srv_handle, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::PeerServerStarted {
+                host_id,
+                listen_addr,
+            } => Some((host_id, listen_addr.parse::<SocketAddr>().unwrap())),
+            _ => None,
+        });
+    let server = Wo211aPeerNode {
+        handle: srv_handle,
+        host_id: srv_host_id,
+        listen_addr: srv_listen_addr,
+        identity_dir: srv_identity_dir,
+        db_path: srv_db_path,
+    };
+    let client = spawn_peer_node(&dir, "cli-r11-02", None);
+    mutually_pair(&server, &client);
+    let (_, sws_id) = open_shared_workspace(&server, &dir.join("ws-r11-02"), "sws-r11-02");
+    set_peer_grant(&server, &client.host_id, PeerCapabilities::all());
+
+    let tid = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.create_thread(&RemoteCreateThreadParams {
+            shared_workspace_id: sws_id.clone(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-3-pro".into()),
+            thinking_level: Some(ThinkingLevel::Medium),
+            first_prompt: "seed hot reused session for r11-02".into(),
+            client_op_id: None,
+            references: Vec::new(),
+            annotations: Vec::new(),
+            creation_intent: Some("interactive".into()),
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+            permission_mode: Some("default".into()),
+        })
+        .await
+        .expect("create hot agy thread")
+        .thread_id
+    });
+    recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadStateUpdated {
+            thread_id,
+            state: crate::model::ThreadRunState::Completed,
+            ..
+        } if thread_id == tid => Some(()),
+        _ => None,
+    });
+    while server.handle.recv_event_timeout(Duration::from_millis(80)).is_some() {}
+    assert!(server.handle.test_has_live_agy_client(&tid));
+    let orig_sid = server
+        .handle
+        .test_agy_session_id(&tid)
+        .expect("live reused session id");
+    assert_eq!(server.handle.test_agy_background_counts(&tid), (0, 0, false));
+
+    // Arm mid-flight background transition during the two-step RPC.
+    shared_state.lock().unwrap().arm_midflight_bg = true;
+    let err = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: Some("gemini-3-flash".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: None,
+        })
+        .await
+        .expect_err("mid-flight background activity MUST reject multi-step commit with 409")
+    });
+    assert_eq!(err.status_code, 409, "P1-R11-02: expected 409, got {err:?}");
+    assert_eq!(err.code, "config_update_failed");
+
+    // Reused client MUST remain 100% alive (never killed by shutdown_agy_client_for_permission_restart).
+    assert!(
+        server.handle.test_has_live_agy_client(&tid),
+        "P1-R11-02: reused ACP client MUST survive mid-flight background 409"
+    );
+    assert_eq!(
+        server.handle.test_agy_session_id(&tid).as_deref(),
+        Some(orig_sid.as_str()),
+        "P1-R11-02: reused session id must remain bound to the intact client"
+    );
+    assert!(shared_state.lock().unwrap().closed_sessions.is_empty());
+
+    // Wait for the surviving reused client's event loop to process the mid-flight background
+    // tool_call and wake thought, proving background tracker and wake observer stayed alive.
+    let bg_deadline = Instant::now() + Duration::from_secs(3);
+    let mut bg_counts = server.handle.test_agy_background_counts(&tid);
+    while bg_counts != (1, 0, true) && Instant::now() < bg_deadline {
+        let _ = server.handle.recv_event_timeout(Duration::from_millis(50));
+        bg_counts = server.handle.test_agy_background_counts(&tid);
+    }
+    assert_eq!(
+        bg_counts,
+        (1, 0, true),
+        "P1-R11-02: surviving reused client MUST keep detached background task tracker & wake observer intact"
+    );
+
+    // SQLite and restored in-memory config snapshot MUST stay at pre-request Pro + Medium.
+    let db = WorkbenchDb::open(&server.db_path).expect("open db");
+    let meta = db
+        .get_thread_metadata(&tid, unix_epoch_ms())
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.model_id.as_deref(), Some("gemini-3-pro"));
+    assert_eq!(meta.thinking_level, Some(ThinkingLevel::Medium));
+    assert_eq!(meta.permission_mode.as_deref(), Some("default"));
+    let opts = server
+        .handle
+        .test_agy_config_options(&tid)
+        .expect("restored in-memory config options");
+    assert_eq!(
+        opts.iter()
+            .find(|o| o.id == "model")
+            .map(|o| o.current_value.as_str()),
+        Some("gemini-3-pro")
+    );
+    assert_eq!(
+        opts.iter()
+            .find(|o| o.id == "thought_level")
+            .map(|o| o.current_value.as_str()),
+        Some("medium")
+    );
+
+    client.handle.shutdown_sync();
+    server.handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo211a_p1_r11_03_recycle_joins_reader_before_final_drain_captures_last_window_mode() {
+    let dir = wo211a_temp_dir("p1-r11-03-join-reader-final-drain");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    #[derive(Default)]
+    struct R11LastWindowMockState {
+        model: String,
+        thought: String,
+        sid: String,
+        emit_last_window_on_eof: bool,
+    }
+
+    let shared_state = Arc::new(Mutex::new(R11LastWindowMockState {
+        model: "gemini-3-pro".to_string(),
+        thought: "medium".to_string(),
+        sid: String::new(),
+        emit_last_window_on_eof: false,
+    }));
+    let state_ref = Arc::clone(&shared_state);
+
+    let make_opts = |m: &str, t: &str| {
+        json!([
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": m,
+                "options": [
+                    { "value": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                    { "value": "gemini-3-flash", "name": "Gemini 3 Flash" }
+                ]
+            },
+            {
+                "id": "thought_level",
+                "name": "Thought Level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": t,
+                "options": [
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" }
+                ]
+            }
+        ])
+    };
+
+    let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let state = Arc::clone(&state_ref);
+        let launched_skip = req.require_skip_permissions;
+        let (c2s_read, c2s_write) = std::io::pipe().expect("r11-03 c2s pipe");
+        let (s2c_read, s2c_write) = std::io::pipe().expect("r11-03 s2c pipe");
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    line.clear();
+                    continue;
+                };
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let params = msg.get("params").cloned().unwrap_or(serde_json::Value::Null);
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "wo211a-r11-03-mock", "version": "1.11.0" },
+                                "agentCapabilities": {
+                                    "loadSession": true,
+                                    "sessionCapabilities": { "load": {}, "fork": {}, "close": {} }
+                                }
+                            }
+                        }),
+                    ),
+                    "session/new" => {
+                        let sid = "agy-r11-03-sess-1".to_string();
+                        let (m, t) = {
+                            let mut st = state.lock().unwrap();
+                            st.sid = sid.clone();
+                            (st.model.clone(), st.thought.clone())
+                        };
+                        send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": {
+                                    "sessionId": sid,
+                                    "models": {
+                                        "currentModelId": m,
+                                        "availableModels": [
+                                            { "modelId": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                                            { "modelId": "gemini-3-flash", "name": "Gemini 3 Flash" }
+                                        ]
+                                    },
+                                    "modes": {
+                                        "currentModeId": "default",
+                                        "availableModes": [
+                                            { "id": "default", "name": "Default" },
+                                            { "id": "plan", "name": "Plan" }
+                                        ]
+                                    },
+                                    "configOptions": make_opts(&m, &t)
+                                }
+                            }),
+                        );
+                    }
+                    "session/set_config_option" => {
+                        let cfg = params["configId"].as_str().unwrap_or("");
+                        let val = params["value"].as_str().unwrap_or("");
+                        let (m, t) = {
+                            let mut st = state.lock().unwrap();
+                            if cfg == "model" {
+                                st.model = val.to_string();
+                            } else if cfg == "thought_level" {
+                                st.thought = val.to_string();
+                            }
+                            (st.model.clone(), st.thought.clone())
+                        };
+                        send(
+                            &mut w,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap(),
+                                "result": { "configOptions": make_opts(&m, &t) }
+                            }),
+                        );
+                    }
+                    "session/prompt" => send(
+                        &mut w,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": { "stopReason": "end_turn" }
+                        }),
+                    ),
+                    _ => {
+                        if let Some(id_val) = id {
+                            send(
+                                &mut w,
+                                json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }),
+                            );
+                        }
+                    }
+                }
+                line.clear();
+            }
+
+            // Strictly AFTER client closes stdin (i.e. strictly AFTER pre-shutdown `try_recv`
+            // has already finished and shutdown is underway), emit a last-window stale step-1
+            // `config_option_update` AND a last-window independent `current_mode_update("plan")`
+            // right before closing stdout!
+            let (emit_eof, sid) = {
+                let mut st = state.lock().unwrap();
+                let flag = st.emit_last_window_on_eof;
+                st.emit_last_window_on_eof = false;
+                (flag, st.sid.clone())
+            };
+            if emit_eof {
+                send(
+                    &mut w,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid,
+                            "update": {
+                                "sessionUpdate": "config_option_update",
+                                "configOptions": make_opts("gemini-3-flash", "medium")
+                            }
+                        }
+                    }),
+                );
+                send(
+                    &mut w,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid,
+                            "update": {
+                                "sessionUpdate": "current_mode_update",
+                                "currentModeId": "plan"
+                            }
+                        }
+                    }),
+                );
+            }
+        });
+        Ok(AgyClient::from_io_with_skip_permissions(
+            s2c_read,
+            c2s_write,
+            launched_skip,
+        ))
+    });
+
+    let server = spawn_peer_node_with_factories(&dir, "srv-r11-03", None, Some(factory));
+    let client = spawn_peer_node(&dir, "cli-r11-03", None);
+    mutually_pair(&server, &client);
+    let (_, sws_id) = open_shared_workspace(&server, &dir.join("ws-r11-03"), "sws-r11-03");
+    set_peer_grant(&server, &client.host_id, PeerCapabilities::all());
+
+    let tid = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.create_thread(&RemoteCreateThreadParams {
+            shared_workspace_id: sws_id.clone(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-3-pro".into()),
+            thinking_level: Some(ThinkingLevel::Medium),
+            first_prompt: "seed hot session for r11-03".into(),
+            client_op_id: None,
+            references: Vec::new(),
+            annotations: Vec::new(),
+            creation_intent: Some("interactive".into()),
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+            permission_mode: Some("default".into()),
+        })
+        .await
+        .expect("create seeded thread")
+        .thread_id
+    });
+    recv_matching(&server.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadStateUpdated {
+            thread_id,
+            state: crate::model::ThreadRunState::Completed,
+            ..
+        } if thread_id == tid => Some(()),
+        _ => None,
+    });
+    while server.handle.recv_event_timeout(Duration::from_millis(80)).is_some() {}
+    assert!(server.handle.test_has_live_agy_client(&tid));
+
+    shared_state.lock().unwrap().emit_last_window_on_eof = true;
+    let resp = rt.block_on(async {
+        let rpc = connect_rpc_client(&client, &server).await;
+        rpc.update_thread_config(&RemoteUpdateThreadConfigParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: tid.clone(),
+            model_id: Some("gemini-3-flash".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            permission_mode: None,
+        })
+        .await
+        .expect("multi-step update with last-window mode update must succeed")
+    });
+    assert_eq!(resp.model_id.as_deref(), Some("gemini-3-flash"));
+    assert_eq!(resp.thinking_level, Some(ThinkingLevel::High));
+    assert_eq!(
+        resp.permission_mode.as_deref(),
+        Some("plan"),
+        "P1-R11-03: last-window current_mode_update(plan) MUST be consumed after reader join"
+    );
+    assert!(
+        !server.handle.test_has_live_agy_client(&tid),
+        "P1-R11-03: idle client must be recycled cleanly"
+    );
+
+    let mut saw_mode_plan = false;
+    let mut spurious_disconnect_or_error = Vec::new();
+    let drain_until = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < drain_until {
+        if let Some(seq) = server.handle.recv_event_timeout(Duration::from_millis(50)) {
+            match seq.event {
+                CoreEvent::SessionModeUpdated { thread_id, mode_id }
+                    if thread_id == tid && mode_id == "plan" =>
+                {
+                    saw_mode_plan = true;
+                }
+                CoreEvent::Error { operation, message } => {
+                    spurious_disconnect_or_error.push(format!("Error({operation}: {message})"));
+                }
+                CoreEvent::NativeSessionUpdated {
+                    thread_id,
+                    native_session_id: None,
+                } if thread_id == tid => {
+                    spurious_disconnect_or_error.push("NativeSessionCleared".to_string());
+                }
+                CoreEvent::ThreadConfigUpdated {
+                    thread_id,
+                    model_id,
+                    thinking_level,
+                } if thread_id == tid
+                    && (model_id.as_deref() != Some("gemini-3-flash")
+                        || thinking_level != Some(ThinkingLevel::High)) =>
+                {
+                    spurious_disconnect_or_error
+                        .push(format!("RegressedConfig({model_id:?}, {thinking_level:?})"));
+                }
+                CoreEvent::TranscriptItemAppended { thread_id, item } if thread_id == tid => {
+                    if let TranscriptItem::SystemNotice { content, .. } = item.item
+                        && (content.contains("断开")
+                            || content.contains("TransportClosed")
+                            || content.contains("关闭"))
+                    {
+                        spurious_disconnect_or_error.push(format!("DisconnectNotice({content})"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_mode_plan,
+        "P1-R11-03: MUST emit SessionModeUpdated('plan') from post-join final drain"
+    );
+    assert!(
+        spurious_disconnect_or_error.is_empty(),
+        "P1-R11-03: graceful recycle MUST NOT emit spurious disconnect errors or config regressions: {spurious_disconnect_or_error:?}"
+    );
+    assert_eq!(
+        server.handle.test_agy_current_mode(&tid).as_deref(),
+        Some("plan")
+    );
+    let db = WorkbenchDb::open(&server.db_path).expect("open db");
+    let meta = db
+        .get_thread_metadata(&tid, unix_epoch_ms())
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.permission_mode.as_deref(), Some("plan"));
+    assert_eq!(meta.model_id.as_deref(), Some("gemini-3-flash"));
+    assert_eq!(meta.thinking_level, Some(ThinkingLevel::High));
+    assert!(meta.native_session_id.is_some());
+
+    client.handle.shutdown_sync();
+    server.handle.shutdown_sync();
     let _ = std::fs::remove_dir_all(&dir);
 }
