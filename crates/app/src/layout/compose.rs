@@ -1059,36 +1059,53 @@ impl OptimisticRollbackPayload {
         let mut saved_draft_images = Vec::new();
         let mut saved_draft_files: Vec<FilePathAttachment> = Vec::new();
         for item in items {
-            let slash_prefix_len = match item.confirmed_slash {
+            let composed = match item.confirmed_slash {
                 Some(ref chip) => {
-                    if item.text.trim().is_empty() {
-                        chip.name.len() + 1
-                    } else {
-                        chip.name.len() + 2
-                    }
+                    let harness = match chip.kind {
+                        ConfirmedSlashKind::HarnessCommand { harness } => harness,
+                        _ => HarnessKind::Agy,
+                    };
+                    chip.compose_submit_text_for_harness(harness, &item.text)
                 }
-                None => 0,
+                None => item.text.clone(),
             };
-            let piece_text = match item.confirmed_slash {
-                Some(ref chip) => {
-                    if item.text.trim().is_empty() {
-                        format!("/{}", chip.name)
-                    } else {
-                        format!("/{} {}", chip.name, item.text)
-                    }
-                }
-                None => item.text,
-            };
+            let piece_text = composed.trim();
             if !piece_text.is_empty() {
                 if !saved_draft_text.is_empty() {
                     saved_draft_text.push_str("\n\n");
                 }
                 let base_offset = saved_draft_text.len();
-                saved_draft_text.push_str(&piece_text);
-                for mut tok in item.inline_tokens {
-                    tok.start = tok.start.saturating_add(base_offset + slash_prefix_len);
-                    tok.end = tok.end.saturating_add(base_offset + slash_prefix_len);
-                    saved_draft_inline_tokens.push(tok);
+                saved_draft_text.push_str(piece_text);
+                let trimmed_item_text = item.text.trim();
+                if !trimmed_item_text.is_empty() && piece_text.ends_with(trimmed_item_text) {
+                    let leading_trim = item.text.len() - item.text.trim_start().len();
+                    let body_prefix_len = piece_text.len() - trimmed_item_text.len();
+                    if let Some(delta) = base_offset.checked_add(body_prefix_len) {
+                        for mut tok in item.inline_tokens {
+                            let (Some(rel_start), Some(rel_end)) = (
+                                tok.start.checked_sub(leading_trim),
+                                tok.end.checked_sub(leading_trim),
+                            ) else {
+                                continue;
+                            };
+                            let (Some(new_start), Some(new_end)) = (
+                                delta.checked_add(rel_start),
+                                delta.checked_add(rel_end),
+                            ) else {
+                                continue;
+                            };
+                            if new_start < new_end
+                                && new_end <= saved_draft_text.len()
+                                && saved_draft_text.is_char_boundary(new_start)
+                                && saved_draft_text.is_char_boundary(new_end)
+                                && &saved_draft_text[new_start..new_end] == tok.text.as_str()
+                            {
+                                tok.start = new_start;
+                                tok.end = new_end;
+                                saved_draft_inline_tokens.push(tok);
+                            }
+                        }
+                    }
                 }
             }
             for r in item.references {

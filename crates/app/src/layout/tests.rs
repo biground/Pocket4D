@@ -15939,3 +15939,392 @@ fn wo211b_r5_p1_03_gpui_remote_steer_unconfirmed_timeout_enters_manual_recovery_
         .expect("wo211b R5 P1-03 GPUI test timed out")
         .expect("wo211b R5 P1-03 GPUI test failed");
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn wo211b_r6_p2_gpui_multi_queued_local_template_504_manual_recovery_preserves_body_and_tokens() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use workbench_core::command::{CoreEvent, CoreRuntime, CoreRuntimeConfig};
+    use workbench_core::model::{
+        DraftInlineToken, HarnessKind, SlashSkillSource, ThreadRunState, TranscriptPage,
+        expand_inline_skill_tokens_for_harness, inline_skill_token_id,
+    };
+    use workbench_core::peer::RemoteThreadSummary;
+    use workbench_core::theme::ThemeMode;
+
+    use super::compose::{extract_draft_inline_tokens, merge_queued_messages_for_target};
+    use crate::composer::slash::{ConfirmedSlashCommand, ConfirmedSlashKind};
+    use crate::theme::{FontConfig, GpuiTheme, apply_theme_mode, init_theme_preference};
+    use crate::window::LaunchConfig;
+    use crate::AutomationConfig;
+
+    let core_cfg = CoreRuntimeConfig::default()
+        .with_control_pipe(false)
+        .with_os_scheduler_sync(false)
+        .with_publish_schedule_endpoint(false)
+        .with_managed_skill_sync(false)
+        .with_managed_pi_extension(false);
+    let core_handle = Arc::new(CoreRuntime::spawn_in_memory(core_cfg));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+    gpui_platform::application().run(move |cx| {
+        gpui_component::init(cx);
+        let fonts = FontConfig::detect(cx);
+        cx.set_global(GpuiTheme::new(ThemeMode::Dark, fonts));
+        init_theme_preference(ThemeMode::Dark, None, cx);
+        apply_theme_mode(ThemeMode::Dark, cx);
+        crate::settings::updater::init_app_updater(cx);
+
+        let options = gpui::WindowOptions {
+            show: false,
+            focus: false,
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                gpui::point(gpui::px(0.), gpui::px(0.)),
+                gpui::size(gpui::px(1280.), gpui::px(800.)),
+            ))),
+            ..Default::default()
+        };
+        let core_for_win = Arc::clone(&core_handle);
+        let done_tx_inner = done_tx.clone();
+
+        let opened = cx.open_window(options, move |window, cx| {
+            let launch_cfg = LaunchConfig::default();
+            let auto_cfg = AutomationConfig::default();
+            let shell = cx.new(|cx| {
+                let mut s = WorkbenchShell::new(
+                    &launch_cfg,
+                    &auto_cfg,
+                    Some(Arc::clone(&core_for_win)),
+                    None,
+                    false,
+                    window,
+                    cx,
+                );
+                s._core_event_task = None;
+                s
+            });
+
+            let shell_for_async = shell.clone();
+            let done_tx_async = done_tx_inner.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    let run_res = cx.update(|window, cx| {
+                        shell_for_async.update(cx, |this, cx| {
+                            let remote_summary = RemoteThreadSummary {
+                                host_id: "host-r6".into(),
+                                shared_workspace_id: "sws-r6".into(),
+                                thread_id: "rthr-r6".into(),
+                                title: "R6 P2 LocalTemplate Multi-Queued Steer Timeout".into(),
+                                harness: HarnessKind::Codex,
+                                model_id: Some("gpt-5.4".into()),
+                                thinking_level: None,
+                                permission_mode: None,
+                                state: ThreadRunState::Running {
+                                    action_summary: "运行中".into(),
+                                },
+                                updated_label: "刚刚".into(),
+                                updated_at_ms: 1000,
+                                total_transcript_items: 1,
+                                parent_thread_id: None,
+                                delegation_request_id: None,
+                                delegation_phase: None,
+                                pending_interaction_count: 0,
+                                is_pinned: false,
+                                scheduled_task_id: None,
+                                scheduled_task_name: None,
+                                archived_at_ms: None,
+                                active_watch_count: 0,
+                            };
+                            let remote_key =
+                                WorkbenchStore::remote_draft_key("host-r6", "rthr-r6");
+                            this.store.apply_remote_thread_opened(
+                                "host-r6".into(),
+                                remote_summary,
+                                TranscriptPage {
+                                    thread_id: "rthr-r6".into(),
+                                    items: Vec::new(),
+                                    earliest_seq: None,
+                                    latest_seq: None,
+                                    total_items: 0,
+                                    has_more: false,
+                                    has_newer: false,
+                                    payload_blobs: Vec::new(),
+                                },
+                                1,
+                            );
+                            this.store.set_draft_text(Some(&remote_key), String::new());
+                            this.sync_composer_from_store_draft(window, cx);
+
+                            let review_tpl = ConfirmedSlashCommand {
+                                name: "review".into(),
+                                kind: ConfirmedSlashKind::LocalTemplate {
+                                    body: "请按严重度逐项审查变更并列出复现路径。".into(),
+                                    config_summary: Some("本地审查模板".into()),
+                                },
+                            };
+                            let mut refresh = false;
+
+                            // 1. LocalTemplate `/review` (template body only) + plain message merged steer
+                            //    -> 504 `steer_timeout_unconfirmed` -> click recovery shelf to restore:
+                            //    restored composer text MUST match original submitted expanded content!
+                            let q1 = this
+                                .queued_messages
+                                .enqueue_with_inline_tokens(
+                                    &remote_key,
+                                    String::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Some(review_tpl.clone()),
+                                )
+                                .expect("enqueue /review LocalTemplate");
+                            let q2 = this
+                                .queued_messages
+                                .enqueue_with_inline_tokens(
+                                    &remote_key,
+                                    "重点核对远端超时恢复边界".into(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    None,
+                                )
+                                .expect("enqueue plain follow-up");
+                            let expected_plain_submit = merge_queued_messages_for_target(
+                                &[q1, q2],
+                                HarnessKind::Codex,
+                                true,
+                            )
+                            .expect("merge local template + plain")
+                            .expect("non-empty merged submission")
+                            .content;
+                            assert_eq!(
+                                expected_plain_submit,
+                                "请按严重度逐项审查变更并列出复现路径。\n\n重点核对远端超时恢复边界"
+                            );
+
+                            this.send_all_queued(window, cx);
+                            assert_eq!(this.pending_remote_queued_sends.len(), 1);
+                            let sid_plain = this
+                                .pending_remote_queued_sends
+                                .keys()
+                                .next()
+                                .cloned()
+                                .expect("pending queued submission id");
+
+                            this.apply_core_event(
+                                CoreEvent::RemotePromptFailed {
+                                    host_id: "host-r6".into(),
+                                    thread_id: "rthr-r6".into(),
+                                    draft_key: String::new(),
+                                    submission_id: sid_plain.clone(),
+                                    message: "[504 steer_timeout_unconfirmed] 请求已派发但等待确认超时，远端可能已受理".into(),
+                                    is_transport_error: false,
+                                    is_unconfirmed_timeout: true,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            assert!(this.queued_messages.is_empty_for(&remote_key));
+                            let shelf_plain =
+                                this.build_composer_queued_messages_state().remote_recoveries;
+                            assert_eq!(shelf_plain.len(), 1);
+                            assert_eq!(shelf_plain[0].recovery_id, sid_plain);
+                            assert_eq!(shelf_plain[0].badge, "超时待确认");
+
+                            assert!(this.restore_remote_draft_recovery_entry(
+                                shelf_plain[0].recovery_id.clone(),
+                                window,
+                                cx,
+                            ));
+                            assert_eq!(
+                                this.store.draft_for(Some(&remote_key)),
+                                expected_plain_submit,
+                                "manual restore after 504 must preserve LocalTemplate body identically to submitted expansion"
+                            );
+                            assert_eq!(
+                                this.composer_textarea.read(cx).value().as_ref(),
+                                expected_plain_submit.as_str()
+                            );
+                            assert!(this.active_confirmed_slash_command().is_none());
+
+                            // 2. LocalTemplate `/review` (with trailing newline in body + extra text
+                            //    carrying an inline skill token & surrounding whitespace) + plain
+                            //    message carrying another inline skill token -> 504 -> manual restore:
+                            //    restored text preserves expanded template body, inline token offsets
+                            //    align byte-for-byte in both store and textarea, and re-expanding for
+                            //    Codex matches the original submitted payload identically!
+                            let ver = this.store.draft_version_for(Some(&remote_key));
+                            let _ = this
+                                .store
+                                .clear_draft_if_version_matches(Some(&remote_key), ver);
+                            this.composer_textarea.update(cx, |ta, cx| {
+                                ta.set_value("", window, cx);
+                            });
+
+                            let review_tpl_trailing = ConfirmedSlashCommand {
+                                name: "review".into(),
+                                kind: ConfirmedSlashKind::LocalTemplate {
+                                    body: "请按严重度逐项审查变更。\n".into(),
+                                    config_summary: None,
+                                },
+                            };
+                            let item1_text = "  结合 /systematic-debugging 核对边界  ".to_string();
+                            let tok1_start = item1_text.find("/systematic-debugging").unwrap();
+                            let tok1 = DraftInlineToken {
+                                start: tok1_start,
+                                end: tok1_start + "/systematic-debugging".len(),
+                                id: inline_skill_token_id(
+                                    SlashSkillSource::Workspace,
+                                    "systematic-debugging",
+                                ),
+                                text: "/systematic-debugging".into(),
+                                label: "/systematic-debugging".into(),
+                            };
+                            let item2_text = "再用 /test-driven-development 补充断言".to_string();
+                            let tok2_start = item2_text.find("/test-driven-development").unwrap();
+                            let tok2 = DraftInlineToken {
+                                start: tok2_start,
+                                end: tok2_start + "/test-driven-development".len(),
+                                id: inline_skill_token_id(
+                                    SlashSkillSource::UserAgents,
+                                    "test-driven-development",
+                                ),
+                                text: "/test-driven-development".into(),
+                                label: "/test-driven-development".into(),
+                            };
+                            let qt1 = this
+                                .queued_messages
+                                .enqueue_with_inline_tokens(
+                                    &remote_key,
+                                    item1_text,
+                                    vec![tok1.clone()],
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Some(review_tpl_trailing),
+                                )
+                                .expect("enqueue /review with inline token");
+                            let qt2 = this
+                                .queued_messages
+                                .enqueue_with_inline_tokens(
+                                    &remote_key,
+                                    item2_text,
+                                    vec![tok2.clone()],
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    None,
+                                )
+                                .expect("enqueue plain message with inline token");
+                            let expected_codex_submit = merge_queued_messages_for_target(
+                                &[qt1, qt2],
+                                HarnessKind::Codex,
+                                true,
+                            )
+                            .expect("merge template + inline tokens")
+                            .expect("non-empty merged submission")
+                            .content;
+                            let expected_restored_text = "请按严重度逐项审查变更。\n\n结合 /systematic-debugging 核对边界\n\n再用 /test-driven-development 补充断言";
+
+                            this.send_all_queued(window, cx);
+                            assert_eq!(this.pending_remote_queued_sends.len(), 1);
+                            let sid_tok = this
+                                .pending_remote_queued_sends
+                                .keys()
+                                .next()
+                                .cloned()
+                                .expect("pending queued submission id with tokens");
+
+                            this.apply_core_event(
+                                CoreEvent::RemotePromptFailed {
+                                    host_id: "host-r6".into(),
+                                    thread_id: "rthr-r6".into(),
+                                    draft_key: String::new(),
+                                    submission_id: sid_tok.clone(),
+                                    message: "[504 steer_timeout_unconfirmed] 请求已派发但等待确认超时，远端可能已受理".into(),
+                                    is_transport_error: false,
+                                    is_unconfirmed_timeout: true,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            let shelf_tok =
+                                this.build_composer_queued_messages_state().remote_recoveries;
+                            assert_eq!(shelf_tok.len(), 1);
+                            assert_eq!(shelf_tok[0].recovery_id, sid_tok);
+
+                            assert!(this.restore_remote_draft_recovery_entry(
+                                shelf_tok[0].recovery_id.clone(),
+                                window,
+                                cx,
+                            ));
+                            let restored_text = this.store.draft_for(Some(&remote_key)).to_string();
+                            let restored_tokens =
+                                this.store.draft_inline_tokens_for(Some(&remote_key)).to_vec();
+                            assert_eq!(restored_text, expected_restored_text);
+                            assert_eq!(
+                                this.composer_textarea.read(cx).value().as_ref(),
+                                expected_restored_text
+                            );
+                            assert_eq!(restored_tokens.len(), 2);
+                            for tok in &restored_tokens {
+                                assert_eq!(
+                                    &restored_text[tok.start..tok.end],
+                                    tok.text.as_str(),
+                                    "restored inline token offset must align exactly with expanded template text: {tok:?}"
+                                );
+                            }
+                            assert_eq!(restored_tokens[0].id, tok1.id);
+                            assert_eq!(restored_tokens[1].id, tok2.id);
+
+                            let live_tokens = extract_draft_inline_tokens(
+                                &this.composer_textarea.read(cx).content(),
+                            );
+                            assert_eq!(
+                                live_tokens, restored_tokens,
+                                "composer textarea InputContent must preserve all aligned inline tokens after restore"
+                            );
+                            assert_eq!(
+                                expand_inline_skill_tokens_for_harness(
+                                    &restored_text,
+                                    &restored_tokens,
+                                    HarnessKind::Codex,
+                                ),
+                                expected_codex_submit,
+                                "re-expanding restored draft must reproduce original submitted content verbatim"
+                            );
+                        });
+                    });
+
+                    let _ = done_tx_async.send(run_res.map_err(|e| format!("{e:?}")));
+                    let _ = cx.update(|_, cx| cx.quit());
+                })
+                .detach();
+
+            shell
+        });
+
+        cx.spawn(async move |cx| {
+            if let Err(err) = opened.await {
+                let _ = done_tx.send(Err(format!("open_window failed: {err:?}")));
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("wo211b R6 P2 GPUI test timed out")
+        .expect("wo211b R6 P2 GPUI test failed");
+}
