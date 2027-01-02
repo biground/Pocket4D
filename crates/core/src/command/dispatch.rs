@@ -834,6 +834,9 @@ impl CoreWorker {
         now: i64,
     ) -> Result<Option<CoreEvent>, String> {
         let will_update_config = model_id.is_some() || thinking_level.is_some();
+        if will_update_config && self.agy_pending_recycle_threads.contains(thread_id) {
+            self.try_recycle_pending_agy_client_if_idle(thread_id, now);
+        }
         let will_skip_live_acp = self.should_skip_local_live_acp_config_update(
             thread_id,
             model_id.as_deref(),
@@ -906,6 +909,7 @@ impl CoreWorker {
             .and_then(AgyClient::opened_model_family);
         let mut agy_override = AgyConfigOverrideOutcome::default();
         let mut deferred_model_family_reset: Option<DeferredAgyModelFamilyReset> = None;
+        let mut skipped_local_live_acp_with_live_client = false;
         let mut config_events = PiConfigEvents::default();
         let live_result: Result<(), String> = (|| {
             let mut applied_live_pi = false;
@@ -976,11 +980,17 @@ impl CoreWorker {
                         ));
                     }
                 } else if skip_live_acp_for_local_unrecyclable {
-                    // P1-R11-04: Local config updates while background activity (or another
-                    // recycle blocker on a multi-step update) is active skip live ACP RPCs and
-                    // client teardown just like active foreground turns — persist to SQLite only
-                    // so background work stays alive and no unisolatable intermediate
-                    // notifications are emitted.
+                    // P1-R11-04 / P1-R12-03: Local config updates while background activity (or
+                    // another recycle blocker on a multi-step update) is active skip live ACP
+                    // RPCs and client teardown just like active foreground turns — persist to
+                    // SQLite only so background work stays alive and no unisolatable intermediate
+                    // notifications are emitted, and mark the live client for safe recycle once
+                    // idle so the next prompt cleanly applies the committed SQLite config.
+                    if (model_id.is_some() || thinking_level.is_some())
+                        && self.agy_clients.contains_key(thread_id)
+                    {
+                        skipped_local_live_acp_with_live_client = true;
+                    }
                 } else {
                     let next_model = model_id
                         .as_deref()
@@ -1130,24 +1140,45 @@ impl CoreWorker {
                     .db
                     .update_thread_config(thread_id, model_id.as_deref(), thinking_level, now)
                 {
-                    Ok(updated) => Ok(ApplyThreadConfigOutcome {
-                        event: if updated {
-                            Some(CoreEvent::ThreadConfigUpdated {
-                                thread_id: thread_id.to_string(),
-                                model_id,
-                                thinking_level,
-                            })
-                        } else {
-                            None
-                        },
-                        agy_override,
-                        deferred_model_family_reset,
-                    }),
+                    Ok(updated) => {
+                        if skipped_local_live_acp_with_live_client
+                            && self.agy_clients.contains_key(thread_id)
+                        {
+                            self.agy_pending_recycle_threads
+                                .insert(thread_id.to_string());
+                        }
+                        Ok(ApplyThreadConfigOutcome {
+                            event: if updated {
+                                Some(CoreEvent::ThreadConfigUpdated {
+                                    thread_id: thread_id.to_string(),
+                                    model_id,
+                                    thinking_level,
+                                })
+                            } else {
+                                None
+                            },
+                            agy_override,
+                            deferred_model_family_reset,
+                        })
+                    }
                     Err(err) => {
                         if options.agy_overrides.teardown_on_live_rpc_failure
                             && agy_override.sent_live_mutation_rpc
                         {
-                            self.shutdown_agy_client_for_permission_restart(thread_id);
+                            if !options.agy_overrides.is_fresh_spawned_client
+                                && self.agy_clients.contains_key(thread_id)
+                                && self.has_active_agy_background_activity(thread_id, now)
+                            {
+                                self.agy_pending_recycle_threads
+                                    .insert(thread_id.to_string());
+                            } else {
+                                self.shutdown_agy_client_for_permission_restart(thread_id);
+                            }
+                        } else if agy_override.sent_live_mutation_rpc
+                            && self.agy_clients.contains_key(thread_id)
+                        {
+                            self.agy_pending_recycle_threads
+                                .insert(thread_id.to_string());
                         }
                         self.restore_agy_memory_snapshot(
                             thread_id,

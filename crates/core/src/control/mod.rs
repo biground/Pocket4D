@@ -260,6 +260,12 @@ pub enum ControlRequest {
     InspectAgyBackgroundCounts {
         thread_id: String,
     },
+    /// Test-only check of whether `thread_id` is marked in `agy_pending_recycle_threads`
+    /// (`P1-R12-01`, `P1-R12-02`, `P1-R12-03`).
+    #[cfg(test)]
+    InspectAgyPendingRecycle {
+        thread_id: String,
+    },
 }
 
 /// Structured reply returned by `CoreWorker` for [`ControlRequest::PeerRpcCall`] (`M6-04`).
@@ -352,6 +358,8 @@ pub enum ControlResponse {
         running_subagent_count: usize,
         wake_observing: bool,
     },
+    #[cfg(test)]
+    AgyPendingRecycle(bool),
 }
 
 /// Error returned by [`ControlClient`] RPC calls.

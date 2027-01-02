@@ -295,6 +295,12 @@ impl CoreWorker {
                     wake_observing,
                 })
             }
+            #[cfg(test)]
+            ControlRequest::InspectAgyPendingRecycle { thread_id } => Ok(
+                ControlResponse::AgyPendingRecycle(
+                    self.agy_pending_recycle_threads.contains(&thread_id),
+                ),
+            ),
         };
         let _ = reply_tx.send(response);
     }

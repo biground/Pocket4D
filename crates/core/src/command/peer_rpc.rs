@@ -1766,6 +1766,24 @@ impl CoreWorker {
                             },
                         );
                     }
+                    // P1-R12-01 / P1-R12-02 / P1-R12-03: If the thread had a dirty/deferred-config
+                    // client pending recycle from a prior background-keepalive event, recycle it
+                    // cleanly now that the session is idle before applying a new remote update.
+                    if self.agy_pending_recycle_threads.contains(&meta.id) {
+                        self.try_recycle_pending_agy_client_if_idle(&meta.id, now);
+                        if self.agy_pending_recycle_threads.contains(&meta.id)
+                            && self.agy_clients.contains_key(&meta.id)
+                        {
+                            return PeerRpcControlReply::err(
+                                409,
+                                "config_update_failed",
+                                format!(
+                                    "{} 当前会话存在待回收的脏配置状态且暂不可安全回收，请稍后重试",
+                                    meta.harness.label()
+                                ),
+                            );
+                        }
+                    }
                 }
                 let prev_agy_current_mode = self.agy_current_modes.get(&meta.id).cloned();
                 let prev_agy_config_options = self.agy_config_options.get(&meta.id).cloned();
@@ -1785,8 +1803,14 @@ impl CoreWorker {
 
                 let rollback_acp_on_failure =
                     |this: &mut Self, spawned_new_client: bool, mutated_live_client: bool| {
-                        if spawned_new_client || mutated_live_client {
+                        let keep_reused_client_for_bg = !spawned_new_client
+                            && this.agy_clients.contains_key(&meta.id)
+                            && this.has_active_agy_background_activity(&meta.id, now);
+                        if spawned_new_client || (mutated_live_client && !keep_reused_client_for_bg)
+                        {
                             this.shutdown_agy_client_for_permission_restart(&meta.id);
+                        } else if mutated_live_client && keep_reused_client_for_bg {
+                            this.agy_pending_recycle_threads.insert(meta.id.clone());
                         }
                         this.restore_agy_memory_snapshot(
                             &meta.id,
@@ -2011,6 +2035,7 @@ impl CoreWorker {
                                 true
                             },
                             teardown_on_live_rpc_failure: true,
+                            is_fresh_spawned_client: spawned_temp_acp,
                         },
                     };
                     match self.apply_thread_config_update_with_options(
@@ -2128,19 +2153,22 @@ impl CoreWorker {
                     if has_pending_bidir || has_active_background {
                         let spawned_new =
                             acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
-                        // P1-R11-02: When active background work appeared mid-flight on an
-                        // existing REUSED client (`!spawned_new`), NEVER tear down the client or
-                        // clear its background trackers / wake observers — only restore in-memory
-                        // snapshots (SQLite is untouched) and return 409. Tear down only if this
-                        // request spawned a fresh temp client (`spawned_new == true`) or when
-                        // rejecting solely due to pending bidirectional interactions without
-                        // active background activity.
-                        let teardown_live_client = if has_active_background {
-                            spawned_new
+                        // P1-R11-02 / P1-R12-01: When active background work appeared mid-flight
+                        // on an existing REUSED client (`!spawned_new`), NEVER tear down the
+                        // client or clear its background trackers / wake observers — mark the
+                        // dirty client in `agy_pending_recycle_threads` (if any live mutation RPC
+                        // was dispatched), restore in-memory snapshots (SQLite is untouched), and
+                        // return 409. Tear down only if this request spawned a fresh temp client
+                        // (`spawned_new == true`) or when rejecting solely due to pending
+                        // bidirectional interactions without active background activity.
+                        if !spawned_new && has_active_background {
+                            if sent_live_acp_mutation && self.agy_clients.contains_key(&meta.id) {
+                                self.agy_pending_recycle_threads.insert(meta.id.clone());
+                            }
+                            rollback_acp_on_failure(self, false, false);
                         } else {
-                            sent_live_acp_mutation
-                        };
-                        rollback_acp_on_failure(self, spawned_new, teardown_live_client);
+                            rollback_acp_on_failure(self, spawned_new, sent_live_acp_mutation);
+                        }
                         return PeerRpcControlReply::err(
                             409,
                             "config_update_failed",
@@ -3733,6 +3761,25 @@ impl CoreWorker {
                     Ok(pair) => pair,
                     Err(reply) => return *reply,
                 };
+                // P1-R12-01(b/c): Before accepting a remote prompt on an ACP thread whose live
+                // client is pending recycle, recycle it if background activity is now idle; if
+                // background activity is still running, reject with 409 rather than sending on a
+                // dirty client with diverged in-process config.
+                if meta.harness.is_acp() && self.agy_pending_recycle_threads.contains(&meta.id) {
+                    self.try_recycle_pending_agy_client_if_idle(&meta.id, now);
+                    if self.agy_pending_recycle_threads.contains(&meta.id)
+                        && self.agy_clients.contains_key(&meta.id)
+                    {
+                        return PeerRpcControlReply::err(
+                            409,
+                            "session_pending_recycle",
+                            format!(
+                                "{} 当前会话存在待回收的配置变更且仍有后台任务运行中，暂不能在未回收的会话上发送新消息，请等待后台任务结束后重试",
+                                meta.harness.label()
+                            ),
+                        );
+                    }
+                }
                 let validated_images = match validate_remote_send_image_attachments(
                     self.db.attachments_dir(),
                     &req.image_attachments,

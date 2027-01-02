@@ -891,6 +891,21 @@ impl CoreHandle {
         }
     }
 
+    /// Directly checks whether `CoreWorker::agy_pending_recycle_threads` contains `thread_id`
+    /// (`P1-R12-01`, `P1-R12-02`, `P1-R12-03`).
+    #[cfg(test)]
+    pub fn test_is_agy_pending_recycle(&self, thread_id: &str) -> bool {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgyPendingRecycle {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyPendingRecycle(pending)) => pending,
+            other => panic!("unexpected InspectAgyPendingRecycle response: {other:?}"),
+        }
+    }
+
     /// Overrides the outbound webhook HTTP client used by the MCP gateway (for deterministic
     /// loopback integration tests; production defaults to SSRF-hardened [`crate::mcp_bridge::ProductionWebhookClient`]).
     pub fn set_mcp_bridge_webhook_client(
@@ -1819,8 +1834,14 @@ pub(super) struct AgyConfigOverrideOptions {
     pub allow_cold_resume_empty_catalog: bool,
     /// When `true`, tears down the ACP client immediately via
     /// `shutdown_agy_client_for_permission_restart` (instead of sending compensating RPCs) if any
-    /// live mutating RPC was dispatched before a failure (`P1-R7-03`, `P1-R7-04`).
+    /// live mutating RPC was dispatched before a failure (`P1-R7-03`, `P1-R7-04`). When
+    /// `!is_fresh_spawned_client` and confirmed background activity is active on a reused client,
+    /// teardown is deferred into `agy_pending_recycle_threads` instead (`P1-R12-02`).
     pub teardown_on_live_rpc_failure: bool,
+    /// Set when the live ACP client was freshly spawned during the current request (e.g. remote
+    /// mode-switch restart), so failure teardown can cleanly destroy the temp client without
+    /// risking pre-existing background activity (`P1-R12-02`).
+    pub is_fresh_spawned_client: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2320,6 +2341,12 @@ struct CoreWorker {
     agy_prompt_image_support: HashMap<String, Option<bool>>,
     agy_current_modes: HashMap<String, String>,
     agy_pending_mode_restore: HashMap<String, String>,
+    /// ACP threads whose live client was kept alive for background activity while its in-process
+    /// config may diverge from SQLite (e.g. 409 keepalive after live mutation, live-RPC failure
+    /// keepalive, or local deferred SQLite-only config update). Late `ConfigUpdate` notifications
+    /// from these clients are ignored, and the client must be cleanly recycled once idle before
+    /// being reused (`P1-R12-01`, `P1-R12-02`, `P1-R12-03`).
+    agy_pending_recycle_threads: HashSet<String>,
     active_agy_turns: HashMap<String, ActiveAgyTurn>,
     // Running cards outlive a prompt. Completed tools and plan snapshots stay turn-local.
     agy_inflight_tools_by_wire_id: HashMap<String, HashMap<String, ActiveAgyToolState>>,
