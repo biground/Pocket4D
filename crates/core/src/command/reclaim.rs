@@ -1066,7 +1066,7 @@ impl CoreWorker {
                 self.agy_available_models.remove(local_tid);
                 self.agy_prompt_image_support.remove(local_tid);
                 self.agy_current_modes.remove(local_tid);
-                self.agy_pending_recycle_threads.remove(local_tid);
+                self.take_agy_pending_recycle_and_record_mode_restore(local_tid, now);
                 self.agy_last_activity_at.remove(local_tid);
                 self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
                 self.agy_aborted_prompt_ids.remove(local_tid);
