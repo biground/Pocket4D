@@ -11714,6 +11714,7 @@ fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
                                 submission_id: "rqueue-2".into(),
                                 message: "network hiccup on q2".into(),
                                 is_transport_error: false,
+                                is_unconfirmed_timeout: false,
                             },
                             &mut refresh,
                             window,
@@ -11739,6 +11740,7 @@ fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
                                 submission_id: "rqueue-stale-999".into(),
                                 message: "stale error".into(),
                                 is_transport_error: false,
+                                is_unconfirmed_timeout: false,
                             },
                             &mut refresh,
                             window,
@@ -11823,6 +11825,7 @@ fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
                                 submission_id: "rsend-p102-1".into(),
                                 message: "upload timeout".into(),
                                 is_transport_error: false,
+                                is_unconfirmed_timeout: false,
                             },
                             &mut refresh,
                             window,
@@ -12456,6 +12459,7 @@ fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
                                 submission_id: sid_fail_1,
                                 message: "network fail 1".into(),
                                 is_transport_error: false,
+                                is_unconfirmed_timeout: false,
                             },
                             &mut refresh,
                             window,
@@ -12484,6 +12488,7 @@ fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
                                 submission_id: sid_fail_2,
                                 message: "network fail 2".into(),
                                 is_transport_error: false,
+                                is_unconfirmed_timeout: false,
                             },
                             &mut refresh,
                             window,
@@ -15530,4 +15535,407 @@ fn wo211b_r2_gpui_concurrent_pins_mention_retry_bound_jump_and_select_thread_id(
         .recv_timeout(Duration::from_secs(20))
         .expect("wo211b R2 GPUI test timed out")
         .expect("wo211b R2 GPUI test failed");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn wo211b_r5_p1_03_gpui_remote_steer_unconfirmed_timeout_enters_manual_recovery_banner() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use workbench_core::command::{CoreEvent, CoreRuntime, CoreRuntimeConfig};
+    use workbench_core::model::{
+        FilePathAttachment, HarnessKind, ImageAttachment, ThreadRunState, TranscriptPage,
+    };
+    use workbench_core::peer::RemoteThreadSummary;
+    use workbench_core::theme::ThemeMode;
+
+    use super::compose::{PendingRemoteQueuedSend, PendingSubmitKind, QueuedMessage};
+    use crate::theme::{
+        ContextualRetryKind, FontConfig, GpuiTheme, ToastTone, apply_theme_mode,
+        init_theme_preference,
+    };
+    use crate::window::LaunchConfig;
+    use crate::AutomationConfig;
+
+    let core_cfg = CoreRuntimeConfig::default()
+        .with_control_pipe(false)
+        .with_os_scheduler_sync(false)
+        .with_publish_schedule_endpoint(false)
+        .with_managed_skill_sync(false)
+        .with_managed_pi_extension(false);
+    let core_handle = Arc::new(CoreRuntime::spawn_in_memory(core_cfg));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+    gpui_platform::application().run(move |cx| {
+        gpui_component::init(cx);
+        let fonts = FontConfig::detect(cx);
+        cx.set_global(GpuiTheme::new(ThemeMode::Dark, fonts));
+        init_theme_preference(ThemeMode::Dark, None, cx);
+        apply_theme_mode(ThemeMode::Dark, cx);
+        crate::settings::updater::init_app_updater(cx);
+
+        let options = gpui::WindowOptions {
+            show: false,
+            focus: false,
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                gpui::point(gpui::px(0.), gpui::px(0.)),
+                gpui::size(gpui::px(1280.), gpui::px(800.)),
+            ))),
+            ..Default::default()
+        };
+        let core_for_win = Arc::clone(&core_handle);
+        let done_tx_inner = done_tx.clone();
+
+        let opened = cx.open_window(options, move |window, cx| {
+            let launch_cfg = LaunchConfig::default();
+            let auto_cfg = AutomationConfig::default();
+            let shell = cx.new(|cx| {
+                let mut s = WorkbenchShell::new(
+                    &launch_cfg,
+                    &auto_cfg,
+                    Some(Arc::clone(&core_for_win)),
+                    None,
+                    false,
+                    window,
+                    cx,
+                );
+                s._core_event_task = None;
+                s
+            });
+
+            let shell_for_async = shell.clone();
+            let done_tx_async = done_tx_inner.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    let run_res = cx.update(|window, cx| {
+                        shell_for_async.update(cx, |this, cx| {
+                            let remote_summary = RemoteThreadSummary {
+                                host_id: "host-r5".into(),
+                                shared_workspace_id: "sws-r5".into(),
+                                thread_id: "rthr-r5".into(),
+                                title: "R5 P1-03 Remote Steer Timeout".into(),
+                                harness: HarnessKind::Codex,
+                                model_id: Some("gpt-5.4".into()),
+                                thinking_level: None,
+                                permission_mode: None,
+                                state: ThreadRunState::Running {
+                                    action_summary: "运行中".into(),
+                                },
+                                updated_label: "刚刚".into(),
+                                updated_at_ms: 1000,
+                                total_transcript_items: 1,
+                                parent_thread_id: None,
+                                delegation_request_id: None,
+                                delegation_phase: None,
+                                pending_interaction_count: 0,
+                                is_pinned: false,
+                                scheduled_task_id: None,
+                                scheduled_task_name: None,
+                                archived_at_ms: None,
+                                active_watch_count: 0,
+                            };
+                            let remote_key =
+                                WorkbenchStore::remote_draft_key("host-r5", "rthr-r5");
+                            this.store.apply_remote_thread_opened(
+                                "host-r5".into(),
+                                remote_summary,
+                                TranscriptPage {
+                                    thread_id: "rthr-r5".into(),
+                                    items: Vec::new(),
+                                    earliest_seq: None,
+                                    latest_seq: None,
+                                    total_items: 0,
+                                    has_more: false,
+                                    has_newer: false,
+                                    payload_blobs: Vec::new(),
+                                },
+                                1,
+                            );
+
+                            let att_img = ImageAttachment {
+                                id: "img-r5-1".into(),
+                                rel_path: "img-r5-1.png".into(),
+                                mime_type: "image/png".into(),
+                                file_name: Some("diag.png".into()),
+                                width: 64,
+                                height: 64,
+                                byte_len: 128,
+                                sha256: "e".repeat(64),
+                            };
+                            let att_file = FilePathAttachment {
+                                path: r"C:\tmp\r5-note.md".into(),
+                                is_dir: false,
+                            };
+                            let mut refresh = false;
+
+                            // 1. Direct remote steer receives 504 `steer_timeout_unconfirmed`:
+                            //    MUST enter WO-211A `UnconfirmedTimeout` manual recovery shelf
+                            //    preserving `submission_id`, NEVER overwrite composer, NEVER
+                            //    auto-enqueue into `queued_messages`, and NEVER show confirmed-fail
+                            //    "directly retryable" toast/banner!
+                            this.store.set_draft_text(Some(&remote_key), String::new());
+                            this.composer_textarea.update(cx, |ta, cx| {
+                                ta.set_value("", window, cx);
+                            });
+                            assert!(
+                                this.submit_guard
+                                    .try_begin(
+                                        PendingSubmitKind::Remote {
+                                            host_id: "host-r5".into(),
+                                            thread_id: "rthr-r5".into(),
+                                            draft_key: remote_key.clone(),
+                                            submission_id: "rsend-r5-504-direct".into(),
+                                            saved_draft_text: "steer payload direct 504".into(),
+                                            saved_draft_inline_tokens: Vec::new(),
+                                            saved_draft_references: Vec::new(),
+                                            saved_draft_annotations: Vec::new(),
+                                            saved_draft_images: vec![att_img.clone()],
+                                            saved_draft_files: vec![att_file.clone()],
+                                            saved_confirmed_slash: None,
+                                        },
+                                        Instant::now(),
+                                    )
+                                    .is_some()
+                            );
+                            this.apply_core_event(
+                                CoreEvent::RemotePromptFailed {
+                                    host_id: "host-r5".into(),
+                                    thread_id: "rthr-r5".into(),
+                                    draft_key: remote_key.clone(),
+                                    submission_id: "rsend-r5-504-direct".into(),
+                                    message: "[504 steer_timeout_unconfirmed] 请求已派发但等待确认超时，远端可能已受理".into(),
+                                    is_transport_error: false,
+                                    is_unconfirmed_timeout: true,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            assert!(
+                                !this.submit_guard.is_submitting(),
+                                "504 steer_timeout_unconfirmed must release submit_guard"
+                            );
+                            assert_eq!(
+                                this.store.draft_for(Some(&remote_key)),
+                                "",
+                                "504 steer_timeout_unconfirmed must NOT overwrite composer directly as confirmed failure"
+                            );
+                            assert!(
+                                this.queued_messages.is_empty_for(&remote_key),
+                                "504 steer_timeout_unconfirmed must NEVER auto-enqueue into queued_messages"
+                            );
+                            let entry = this
+                                .remote_draft_recoveries
+                                .get("rsend-r5-504-direct")
+                                .expect("504 steer_timeout_unconfirmed must stash UnconfirmedTimeout recovery keyed by submission_id");
+                            assert_eq!(
+                                entry.reason,
+                                super::compose::RemoteDraftRecoveryReason::UnconfirmedTimeout
+                            );
+                            assert_eq!(
+                                entry.submission_id.as_deref(),
+                                Some("rsend-r5-504-direct")
+                            );
+                            assert_eq!(entry.payload.saved_draft_text, "steer payload direct 504");
+                            let previews = this.active_remote_draft_recovery_previews();
+                            assert_eq!(previews.len(), 1);
+                            assert_eq!(previews[0].badge, "超时待确认");
+                            assert_eq!(
+                                this.contextual_error.as_ref().and_then(|e| e.retry_kind.clone()),
+                                Some(ContextualRetryKind::RestoreRemoteDraftRecovery {
+                                    recovery_id: "rsend-r5-504-direct".into(),
+                                    draft_key: remote_key.clone(),
+                                })
+                            );
+                            let note = this
+                                .contextual_error
+                                .as_ref()
+                                .and_then(|e| e.preserved_note.as_deref())
+                                .unwrap_or("");
+                            assert!(
+                                note.contains("不会自动重发") && note.contains("核对远端对话"),
+                                "timeout recovery banner must warn against auto-resend and prompt remote check, got: {note}"
+                            );
+                            assert!(
+                                !note.contains("可直接重试"),
+                                "unconfirmed timeout must NOT claim direct retryability, got: {note}"
+                            );
+                            let toast = this.toast.current().expect("expected warning toast");
+                            assert_eq!(toast.tone, ToastTone::Warning);
+                            assert!(
+                                toast.message.contains("可能已受理") && toast.message.contains("不会自动重发"),
+                                "toast must communicate unconfirmed timeout, got: {}",
+                                toast.message
+                            );
+                            assert!(!toast.message.contains("草稿与附件已恢复"));
+
+                            // Remote turn completes -> MUST NOT auto-resend the 504 steer!
+                            this.apply_core_event(
+                                CoreEvent::RemoteThreadUpdated {
+                                    host_id: "host-r5".into(),
+                                    thread_id: "rthr-r5".into(),
+                                    update: workbench_core::peer::RemoteThreadViewUpdate::ThreadStateUpdated {
+                                        state: ThreadRunState::Completed,
+                                        turn_metrics: workbench_core::model::TurnMetrics::default(),
+                                        active_watch_count: 0,
+                                    },
+                                    latest_seq: Some(2),
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            assert!(this.queued_messages.is_empty_for(&remote_key));
+                            assert!(this.pending_remote_queued_sends.is_empty());
+
+                            // 2. Queued remote steer receives 504 `rpc_timeout`:
+                            //    MUST NOT restore into auto-dequeue `queued_messages`; MUST stash
+                            //    as `UnconfirmedTimeout` recovery with lossless attachments!
+                            this.pending_remote_queued_sends.insert(
+                                "rqueue-r5-504".into(),
+                                PendingRemoteQueuedSend {
+                                    submission_id: "rqueue-r5-504".into(),
+                                    draft_key: remote_key.clone(),
+                                    items: vec![QueuedMessage {
+                                        id: 77,
+                                        text: "queued steer payload 504".into(),
+                                        inline_tokens: Vec::new(),
+                                        references: Vec::new(),
+                                        annotations: Vec::new(),
+                                        images: vec![att_img.clone()],
+                                        files: vec![att_file.clone()],
+                                        confirmed_slash: None,
+                                    }],
+                                },
+                            );
+                            this.apply_core_event(
+                                CoreEvent::RemotePromptFailed {
+                                    host_id: "host-r5".into(),
+                                    thread_id: "rthr-r5".into(),
+                                    draft_key: String::new(),
+                                    submission_id: "rqueue-r5-504".into(),
+                                    message: "[504 rpc_timeout] peer RPC 'thread_send' timed out".into(),
+                                    is_transport_error: false,
+                                    is_unconfirmed_timeout: true,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            assert!(
+                                this.queued_messages.is_empty_for(&remote_key),
+                                "504 on queued steer must NEVER reinsert into auto-dequeue queue"
+                            );
+                            let q_entry = this
+                                .remote_draft_recoveries
+                                .get("rqueue-r5-504")
+                                .expect("queued 504 must enter UnconfirmedTimeout recovery");
+                            assert_eq!(
+                                q_entry.reason,
+                                super::compose::RemoteDraftRecoveryReason::UnconfirmedTimeout
+                            );
+                            assert_eq!(q_entry.payload.saved_draft_text, "queued steer payload 504");
+                            assert_eq!(q_entry.payload.saved_draft_images.len(), 1);
+                            assert_eq!(q_entry.payload.saved_draft_files.len(), 1);
+
+                            // 3. Late `RemotePromptFailed { is_unconfirmed_timeout: true }` on an
+                            //    existing `UnconfirmedTimeout` recovery MUST NOT promote it to
+                            //    `ConfirmedFailure`!
+                            this.apply_core_event(
+                                CoreEvent::RemotePromptFailed {
+                                    host_id: "host-r5".into(),
+                                    thread_id: "rthr-r5".into(),
+                                    draft_key: remote_key.clone(),
+                                    submission_id: "rsend-r5-504-direct".into(),
+                                    message: "[504 steer_timeout_unconfirmed] late unconfirmed timeout".into(),
+                                    is_transport_error: false,
+                                    is_unconfirmed_timeout: true,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            assert_eq!(
+                                this.remote_draft_recoveries
+                                    .get("rsend-r5-504-direct")
+                                    .map(|e| e.reason),
+                                Some(super::compose::RemoteDraftRecoveryReason::UnconfirmedTimeout),
+                                "late unconfirmed timeout must keep UnconfirmedTimeout reason"
+                            );
+
+                            // 4. Contrast: Confirmed failure (`409 steer_failed`,
+                            //    `is_unconfirmed_timeout: false`) keeps existing immediate draft
+                            //    restore path!
+                            this.remote_draft_recoveries.clear();
+                            this.contextual_error = None;
+                            this.toast.dismiss();
+                            assert!(
+                                this.submit_guard
+                                    .try_begin(
+                                        PendingSubmitKind::Remote {
+                                            host_id: "host-r5".into(),
+                                            thread_id: "rthr-r5".into(),
+                                            draft_key: remote_key.clone(),
+                                            submission_id: "rsend-r5-409-confirmed".into(),
+                                            saved_draft_text: "confirmed 409 steer draft".into(),
+                                            saved_draft_inline_tokens: Vec::new(),
+                                            saved_draft_references: Vec::new(),
+                                            saved_draft_annotations: Vec::new(),
+                                            saved_draft_images: Vec::new(),
+                                            saved_draft_files: Vec::new(),
+                                            saved_confirmed_slash: None,
+                                        },
+                                        Instant::now(),
+                                    )
+                                    .is_some()
+                            );
+                            this.apply_core_event(
+                                CoreEvent::RemotePromptFailed {
+                                    host_id: "host-r5".into(),
+                                    thread_id: "rthr-r5".into(),
+                                    draft_key: remote_key.clone(),
+                                    submission_id: "rsend-r5-409-confirmed".into(),
+                                    message: "[409 steer_failed] activeTurnNotSteerable".into(),
+                                    is_transport_error: false,
+                                    is_unconfirmed_timeout: false,
+                                },
+                                &mut refresh,
+                                window,
+                                cx,
+                            );
+                            assert_eq!(
+                                this.store.draft_for(Some(&remote_key)),
+                                "confirmed 409 steer draft",
+                                "confirmed 409 steer_failed must keep immediate composer draft restoration"
+                            );
+                            assert!(this.remote_draft_recoveries.is_empty());
+                            assert_eq!(
+                                this.toast.current().map(|t| t.tone),
+                                Some(ToastTone::Error)
+                            );
+                        });
+                    });
+
+                    let _ = done_tx_async.send(run_res.map_err(|e| format!("{e:?}")));
+                    let _ = cx.update(|_, cx| cx.quit());
+                })
+                .detach();
+
+            shell
+        });
+
+        cx.spawn(async move |cx| {
+            if let Err(err) = opened.await {
+                let _ = done_tx.send(Err(format!("open_window failed: {err:?}")));
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("wo211b R5 P1-03 GPUI test timed out")
+        .expect("wo211b R5 P1-03 GPUI test failed");
 }

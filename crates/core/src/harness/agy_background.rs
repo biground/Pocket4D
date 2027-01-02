@@ -1326,6 +1326,10 @@ impl AgyBackgroundTracker {
         self.task_ids_by_wire.remove(wire_id);
     }
 
+    pub(crate) fn has_known_tool_wire(&self, wire_id: &str) -> bool {
+        self.plan_prompt_seqs.contains_key(wire_id) || self.task_ids_by_wire.contains_key(wire_id)
+    }
+
     pub(crate) fn is_settled_task_wire(&self, wire_id: &str) -> bool {
         self.task_ids_by_wire
             .get(wire_id)

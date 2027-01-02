@@ -1030,6 +1030,99 @@ impl OptimisticRollbackPayload {
             && self.saved_draft_files.is_empty()
             && self.saved_confirmed_slash.is_none()
     }
+
+    /// Converts one or more queued remote messages into a lossless manual-only recovery payload
+    /// when a queued remote send/steer times out without confirmation (`WO-211B` R5-P1-03).
+    pub(super) fn from_queued_messages(
+        draft_key: String,
+        mut items: Vec<QueuedMessage>,
+    ) -> Self {
+        if items.len() == 1 {
+            let item = items.pop().expect("single queued item");
+            return Self {
+                temp_thread_id: String::new(),
+                saved_workspace_id: String::new(),
+                remote_draft_key: Some(draft_key),
+                saved_draft_text: item.text,
+                saved_draft_inline_tokens: item.inline_tokens,
+                saved_draft_references: item.references,
+                saved_draft_annotations: item.annotations,
+                saved_draft_images: item.images,
+                saved_draft_files: item.files,
+                saved_confirmed_slash: item.confirmed_slash,
+            };
+        }
+        let mut saved_draft_text = String::new();
+        let mut saved_draft_inline_tokens = Vec::new();
+        let mut saved_draft_references: Vec<ThreadReference> = Vec::new();
+        let mut saved_draft_annotations = Vec::new();
+        let mut saved_draft_images = Vec::new();
+        let mut saved_draft_files: Vec<FilePathAttachment> = Vec::new();
+        for item in items {
+            let slash_prefix_len = match item.confirmed_slash {
+                Some(ref chip) => {
+                    if item.text.trim().is_empty() {
+                        chip.name.len() + 1
+                    } else {
+                        chip.name.len() + 2
+                    }
+                }
+                None => 0,
+            };
+            let piece_text = match item.confirmed_slash {
+                Some(ref chip) => {
+                    if item.text.trim().is_empty() {
+                        format!("/{}", chip.name)
+                    } else {
+                        format!("/{} {}", chip.name, item.text)
+                    }
+                }
+                None => item.text,
+            };
+            if !piece_text.is_empty() {
+                if !saved_draft_text.is_empty() {
+                    saved_draft_text.push_str("\n\n");
+                }
+                let base_offset = saved_draft_text.len();
+                saved_draft_text.push_str(&piece_text);
+                for mut tok in item.inline_tokens {
+                    tok.start = tok.start.saturating_add(base_offset + slash_prefix_len);
+                    tok.end = tok.end.saturating_add(base_offset + slash_prefix_len);
+                    saved_draft_inline_tokens.push(tok);
+                }
+            }
+            for r in item.references {
+                if !saved_draft_references
+                    .iter()
+                    .any(|existing| existing.matches_same_thread(&r))
+                {
+                    saved_draft_references.push(r);
+                }
+            }
+            saved_draft_annotations.extend(item.annotations);
+            saved_draft_images.extend(item.images);
+            for f in item.files {
+                if !saved_draft_files
+                    .iter()
+                    .any(|existing| existing.matches_same_path(&f))
+                {
+                    saved_draft_files.push(f);
+                }
+            }
+        }
+        Self {
+            temp_thread_id: String::new(),
+            saved_workspace_id: String::new(),
+            remote_draft_key: Some(draft_key),
+            saved_draft_text,
+            saved_draft_inline_tokens,
+            saved_draft_references,
+            saved_draft_annotations,
+            saved_draft_images,
+            saved_draft_files,
+            saved_confirmed_slash: None,
+        }
+    }
 }
 
 /// Computes the canonical `ContextualError::scope` key for a local thread or workspace empty draft
@@ -1724,7 +1817,7 @@ impl WorkbenchShell {
                 recovery_id,
                 draft_key,
             } => (
-                Some("提交超时未确认，已暂存为仅手动恢复记录（不会自动重发）；若确认未送达，点击“重试”可无损恢复".into()),
+                Some("提交超时未确认，远端可能已受理；已暂存为仅手动恢复记录（不会自动重发），请核对远端对话确认未送达后再点击“重试”无损恢复".into()),
                 Some(crate::theme::ContextualRetryKind::RestoreRemoteDraftRecovery {
                     recovery_id,
                     draft_key,
@@ -1924,25 +2017,12 @@ impl WorkbenchShell {
         );
         let submission_id = expired.kind.submission_id().map(str::to_string);
         let outcome = if is_remote_submit {
-            if let Some(rollback) = expired.kind.into_rollback_payload()
-                && !rollback.is_empty()
-                && let Some(draft_key) = rollback.remote_draft_key.clone()
-            {
-                let recovery_id = submission_id
-                    .clone()
-                    .unwrap_or_else(|| self.next_remote_submission_id("rtimeout"));
-                self.stash_remote_draft_recovery(
-                    recovery_id.clone(),
+            if let Some(rollback) = expired.kind.into_rollback_payload() {
+                self.stash_unconfirmed_remote_timeout_recovery(
                     submission_id,
-                    draft_key.clone(),
                     origin_scope.clone(),
-                    RemoteDraftRecoveryReason::UnconfirmedTimeout,
                     rollback,
-                );
-                OptimisticRollbackOutcome::StashedForManualTimeoutRecovery {
-                    recovery_id,
-                    draft_key,
-                }
+                )
             } else {
                 OptimisticRollbackOutcome::NotApplied
             }
@@ -1964,6 +2044,40 @@ impl WorkbenchShell {
     pub(super) fn clear_submit_guard_timeout(&mut self) {
         if !self.submit_guard.is_submitting() {
             self.submit_guard_timeout_task = None;
+        }
+    }
+
+    /// Stashes a remote prompt whose confirmation timed out (`504 steer_timeout_unconfirmed` /
+    /// post-dispatch `rpc_timeout` / local `submit_guard` timeout) as a manual-only
+    /// `UnconfirmedTimeout` recovery record keyed by `submission_id` (`WO-211A`, `WO-211B` R5-P1-03).
+    /// NEVER overwrites the active composer draft and NEVER enqueues into auto-dequeue `queued_messages`.
+    pub(super) fn stash_unconfirmed_remote_timeout_recovery(
+        &mut self,
+        submission_id: Option<String>,
+        origin_scope: String,
+        rollback: OptimisticRollbackPayload,
+    ) -> OptimisticRollbackOutcome {
+        if rollback.is_empty() {
+            return OptimisticRollbackOutcome::NotApplied;
+        }
+        let Some(draft_key) = rollback.remote_draft_key.clone() else {
+            return OptimisticRollbackOutcome::NotApplied;
+        };
+        let clean_sid = submission_id.filter(|s| !s.is_empty());
+        let recovery_id = clean_sid
+            .clone()
+            .unwrap_or_else(|| self.next_remote_submission_id("rtimeout"));
+        self.stash_remote_draft_recovery(
+            recovery_id.clone(),
+            clean_sid,
+            draft_key.clone(),
+            origin_scope,
+            RemoteDraftRecoveryReason::UnconfirmedTimeout,
+            rollback,
+        );
+        OptimisticRollbackOutcome::StashedForManualTimeoutRecovery {
+            recovery_id,
+            draft_key,
         }
     }
 
@@ -2040,7 +2154,7 @@ impl WorkbenchShell {
             RemoteDraftRecoveryReason::UnconfirmedTimeout => (
                 "RemoteDraftTimeoutRecovery",
                 "此前有提交超时的草稿待确认",
-                "已暂存为仅手动恢复记录（不会自动重发）；若确认未送达，点击“重试”可无损恢复",
+                "已暂存为仅手动恢复记录（不会自动重发）；请核对远端对话确认未送达后再点击“重试”无损恢复",
             ),
             RemoteDraftRecoveryReason::SwappedComposerDraft => (
                 "RestoreRemoteDraftRecovery",
@@ -2084,6 +2198,52 @@ impl WorkbenchShell {
                 self.contextual_error = None;
             }
         }
+    }
+
+    /// Keeps a previously stashed `UnconfirmedTimeout` recovery entry as `UnconfirmedTimeout`
+    /// (NEVER promoting it to `ConfirmedFailure`) when a late `RemotePromptFailed` also carries
+    /// an unconfirmed timeout (`504` / `steer_timeout_unconfirmed` / `rpc_timeout`, `WO-211B` R5-P1-03).
+    pub(super) fn keep_timed_out_remote_recovery_unconfirmed(
+        &mut self,
+        submission_id: &str,
+        operation: String,
+        message: String,
+    ) -> bool {
+        if submission_id.is_empty() {
+            return false;
+        }
+        let matching_key = if self
+            .remote_draft_recoveries
+            .get(submission_id)
+            .is_some_and(|e| e.submission_id.as_deref() == Some(submission_id))
+        {
+            Some(submission_id.to_string())
+        } else {
+            self.remote_draft_recoveries
+                .iter()
+                .find(|(_, e)| e.submission_id.as_deref() == Some(submission_id))
+                .map(|(k, _)| k.clone())
+        };
+        let Some(key) = matching_key else {
+            return false;
+        };
+        let Some(entry) = self.remote_draft_recoveries.get_mut(&key) else {
+            return false;
+        };
+        entry.reason = RemoteDraftRecoveryReason::UnconfirmedTimeout;
+        let origin_scope = entry.origin_scope.clone();
+        let recovery_id = entry.recovery_id.clone();
+        let draft_key = entry.draft_key.clone();
+        self.set_submit_contextual_error_with_outcome(
+            origin_scope,
+            operation,
+            message,
+            OptimisticRollbackOutcome::StashedForManualTimeoutRecovery {
+                recovery_id,
+                draft_key,
+            },
+        );
+        true
     }
 
     /// Promotes a previously timed-out unconfirmed recovery entry to `ConfirmedFailure` when a

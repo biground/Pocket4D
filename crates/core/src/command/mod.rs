@@ -1627,9 +1627,10 @@ pub(super) struct SubmitPromptOutcome {
 }
 
 /// Maximum host-side wait budget for explicit remote `RequireSteer` RPCs, strictly below
-/// `peer::DEFAULT_RPC_CALL_TIMEOUT` (15s) so slow Codex `turn/steer` or delayed ACP steers
-/// settle cleanly with `409 steer_failed` before the remote client times out and restores its
-/// draft (`WO-211B` R4-P1-03).
+/// `peer::DEFAULT_RPC_CALL_TIMEOUT` (15s) so undispatched delayed ACP steers settle with
+/// `409 steer_failed`, while already-dispatched slow Codex `turn/steer` or in-flight ACP steers
+/// settle cleanly with `504 steer_timeout_unconfirmed` before the remote Peer RPC times out
+/// (`WO-211B` R4-P1-03 / R5-P1-03).
 pub(super) const REMOTE_REQUIRE_STEER_TIMEOUT: Duration = Duration::from_secs(12);
 
 const _: () = assert!(
@@ -1638,9 +1639,9 @@ const _: () = assert!(
 
 /// Holds an unsettled remote `METHOD_THREAD_SEND` (`req.steer == true`) control reply channel
 /// across asynchronous Codex `turn/steer` or deferred/in-flight ACP steer handoffs without
-/// blocking `CoreWorker` (`WO-211B` R2-P1-02 / R4-P1-01 / R4-P1-03). Dropping without explicitly
-/// replying fails closed with `409 steer_failed` so remote clients recover their draft instead of
-/// hanging or losing input.
+/// blocking `CoreWorker` (`WO-211B` R2-P1-02 / R4-P1-01 / R4-P1-03 / R5-P1-03). Dropping without
+/// explicitly replying fails closed with `409 steer_failed` so remote clients recover their draft
+/// instead of hanging or losing input.
 pub(super) struct PendingRemoteSteerReply {
     reply_tx: Option<ControlOneshotSender<Result<ControlResponse, ControlError>>>,
     host_id: String,
@@ -1675,6 +1676,17 @@ impl PendingRemoteSteerReply {
         Instant::now() >= self.deadline
     }
 
+    pub fn remaining_budget(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_for_test(&mut self) {
+        self.deadline = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
+    }
+
     pub(super) fn disarm(mut self) {
         let _ = self.reply_tx.take();
     }
@@ -1702,6 +1714,14 @@ impl PendingRemoteSteerReply {
         if let Some(tx) = self.reply_tx.take() {
             let _ = tx.send(Ok(ControlResponse::PeerRpcResult(
                 PeerRpcControlReply::err(409, "steer_failed", reason),
+            )));
+        }
+    }
+
+    pub(super) fn reply_steer_timeout_unconfirmed(mut self, reason: impl Into<String>) {
+        if let Some(tx) = self.reply_tx.take() {
+            let _ = tx.send(Ok(ControlResponse::PeerRpcResult(
+                PeerRpcControlReply::err(504, "steer_timeout_unconfirmed", reason),
             )));
         }
     }
@@ -2134,6 +2154,7 @@ enum WorkerAsyncResult {
         draft_key: String,
         draft_version: u64,
         submission_id: String,
+        thread_send_attempted: bool,
         result: Result<serde_json::Value, PeerRpcError>,
     },
     /// Completed UI-initiated remote `create_thread` RPC (`WO-119C-1`, `WO-211A`).
@@ -3142,6 +3163,33 @@ fn is_transport_disconnect_error(err: &HarnessError) -> bool {
         || msg.contains("codex stdio closed")
         || msg.contains("codex stdio client is shut down")
         || msg.contains("failed to enqueue rpc request")
+}
+
+/// Returns `true` when Codex `turn/steer` timed out locally AFTER enqueueing the JSON-RPC
+/// request to Codex stdio (acceptance cannot be ruled out -> `504 steer_timeout_unconfirmed`),
+/// strictly excluding JSON-RPC rejections (`rpc_code.is_some()`), pre-send serialization, and
+/// writer-channel enqueue failures (`WO-211B` R5-P1-03).
+pub(super) fn is_codex_steer_timeout_unconfirmed_error(err: &HarnessError) -> bool {
+    if err.rpc_code.is_some() {
+        return false;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    !lower.contains("failed to enqueue")
+        && !lower.contains("serialize rpc request failed")
+        && (lower.contains("timed out")
+            || lower.contains("timeout")
+            || err.message.contains("超时"))
+}
+
+/// Returns `true` when a failed remote `thread_send` RPC represents an unconfirmed post-dispatch
+/// timeout (`504` / `steer_timeout_unconfirmed` / post-dispatch `rpc_timeout`) rather than a
+/// confirmed rejection (`409 steer_failed` / `403` / `501` / pre-send failure, `WO-211B` R5-P1-03).
+pub(super) fn is_unconfirmed_remote_prompt_timeout_error(
+    err: &PeerRpcError,
+    thread_send_attempted: bool,
+) -> bool {
+    err.code == "steer_timeout_unconfirmed"
+        || (thread_send_attempted && (err.status_code == 504 || err.code == "rpc_timeout"))
 }
 
 /// Returns `true` when an error occurred after handing a prompt / WatchWake to the native Harness

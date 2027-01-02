@@ -707,7 +707,14 @@ impl CoreWorker {
                     }
                     Err(err) => {
                         if let Some(reply) = pending_remote_reply {
-                            reply.reply_steer_failed(clean_diagnostic(&err.message));
+                            let diag = clean_diagnostic(&err.message);
+                            if is_codex_steer_timeout_unconfirmed_error(&err) {
+                                reply.reply_steer_timeout_unconfirmed(format!(
+                                    "Codex 插话请求已派发但等待确认超时，远端可能已受理，请核对远端对话后再决定是否重试（{diag}）"
+                                ));
+                            } else {
+                                reply.reply_steer_failed(diag);
+                            }
                         }
                         if self.active_turns.contains_key(&thread.id)
                             && !is_transport_disconnect_error(&err)
@@ -826,6 +833,7 @@ impl CoreWorker {
                 draft_key,
                 draft_version,
                 submission_id,
+                thread_send_attempted,
                 result,
             } => match result {
                 Ok(_) => {
@@ -848,6 +856,8 @@ impl CoreWorker {
                 }
                 Err(err) => {
                     let is_transport_error = err.code == "transport" || err.status_code == 503;
+                    let is_unconfirmed_timeout =
+                        is_unconfirmed_remote_prompt_timeout_error(&err, thread_send_attempted);
                     self.emit(CoreEvent::RemotePromptFailed {
                         host_id,
                         thread_id,
@@ -855,6 +865,7 @@ impl CoreWorker {
                         submission_id,
                         message: err.to_string(),
                         is_transport_error,
+                        is_unconfirmed_timeout,
                     });
                 }
             },

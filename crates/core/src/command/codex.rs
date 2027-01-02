@@ -598,6 +598,10 @@ impl CoreWorker {
                         reply.disarm();
                         return (false, None);
                     }
+                    if reply.is_expired() {
+                        reply.reply_steer_failed("Codex 插话等待超时，未派发");
+                        return (false, None);
+                    }
                     Some(reply)
                 } else {
                     None
@@ -606,7 +610,10 @@ impl CoreWorker {
                 None
             };
             let steer_timeout = if steer_policy == PromptSteerPolicy::RequireSteer {
-                REMOTE_REQUIRE_STEER_TIMEOUT
+                pending_remote_reply
+                    .as_ref()
+                    .map(PendingRemoteSteerReply::remaining_budget)
+                    .unwrap_or(REMOTE_REQUIRE_STEER_TIMEOUT)
             } else {
                 crate::harness::codex::DEFAULT_RPC_TIMEOUT
             };

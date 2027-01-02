@@ -2561,6 +2561,7 @@ impl WorkbenchShell {
                 submission_id,
                 message,
                 is_transport_error,
+                is_unconfirmed_timeout,
             } => {
                 let remote_scope =
                     super::compose::remote_contextual_error_scope(&host_id, &thread_id);
@@ -2573,75 +2574,151 @@ impl WorkbenchShell {
                     self.store.mark_remote_host_offline(&host_id, message.clone());
                 }
                 if let Some(restored) = self.pending_remote_queued_sends.remove(&submission_id) {
-                    self.queued_messages
-                        .restore_front_batch(&restored.draft_key, restored.items);
-                    self.sync_composer_placeholder(window, cx);
-                    self.show_toast(
-                        crate::theme::ToastTone::Error,
-                        format!("远端排队消息发送失败，已恢复到队列：{message}"),
-                        cx,
-                    );
+                    if is_unconfirmed_timeout {
+                        let rollback =
+                            super::compose::OptimisticRollbackPayload::from_queued_messages(
+                                restored.draft_key,
+                                restored.items,
+                            );
+                        let outcome = self.stash_unconfirmed_remote_timeout_recovery(
+                            Some(submission_id.clone()),
+                            remote_scope.clone(),
+                            rollback,
+                        );
+                        self.set_submit_contextual_error_with_outcome(
+                            remote_scope,
+                            format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
+                            message.clone(),
+                            outcome,
+                        );
+                        self.sync_composer_placeholder(window, cx);
+                        self.show_toast(
+                            crate::theme::ToastTone::Warning,
+                            format!(
+                                "远端插话/发送等待确认超时（远端可能已受理，不会自动重发）；原消息已暂存为待核对恢复项，请核对远端对话后再手动决定是否恢复：{message}"
+                            ),
+                            cx,
+                        );
+                    } else {
+                        self.queued_messages
+                            .restore_front_batch(&restored.draft_key, restored.items);
+                        self.sync_composer_placeholder(window, cx);
+                        self.show_toast(
+                            crate::theme::ToastTone::Error,
+                            format!("远端排队消息发送失败，已恢复到队列：{message}"),
+                            cx,
+                        );
+                    }
                 } else if let Some(matched) = self.submit_guard.on_remote_prompt_failed(&submission_id) {
                     self.clear_submit_guard_timeout();
-                    let outcome = if let Some(payload) = matched.rollback {
-                        self.rollback_optimistic_new_thread_ui_with_submission_id(
-                            payload,
-                            matched.submission_id,
+                    if is_unconfirmed_timeout {
+                        let outcome = if let Some(payload) = matched.rollback {
+                            self.stash_unconfirmed_remote_timeout_recovery(
+                                matched.submission_id,
+                                matched.origin_scope.clone(),
+                                payload,
+                            )
+                        } else {
+                            super::compose::OptimisticRollbackOutcome::NotApplied
+                        };
+                        self.set_submit_contextual_error_with_outcome(
+                            matched.origin_scope,
+                            format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
+                            message.clone(),
+                            outcome,
+                        );
+                        self.show_toast(
+                            crate::theme::ToastTone::Warning,
+                            format!(
+                                "远端插话/发送等待确认超时（远端可能已受理，不会自动重发）；原草稿已暂存为待核对恢复项，请核对远端对话后再手动决定是否恢复：{message}"
+                            ),
+                            cx,
+                        );
+                    } else {
+                        let outcome = if let Some(payload) = matched.rollback {
+                            self.rollback_optimistic_new_thread_ui_with_submission_id(
+                                payload,
+                                matched.submission_id,
+                                window,
+                                cx,
+                            )
+                        } else {
+                            super::compose::OptimisticRollbackOutcome::NotApplied
+                        };
+                        let toast_msg = match &outcome {
+                            super::compose::OptimisticRollbackOutcome::RestoredToDraft => {
+                                format!("远端消息发送失败，草稿与附件已恢复：{message}")
+                            }
+                            super::compose::OptimisticRollbackOutcome::QueuedForRetry => {
+                                format!("远端消息发送失败，已保留新草稿并将失败消息退回待发队列：{message}")
+                            }
+                            super::compose::OptimisticRollbackOutcome::StashedForRecovery { .. }
+                            | super::compose::OptimisticRollbackOutcome::StashedForManualTimeoutRecovery {
+                                ..
+                            } => {
+                                format!("远端消息发送失败，已暂存原草稿供恢复：{message}")
+                            }
+                            super::compose::OptimisticRollbackOutcome::NotApplied => {
+                                format!("远端消息发送失败：{message}")
+                            }
+                        };
+                        self.set_submit_contextual_error_with_outcome(
+                            matched.origin_scope,
+                            format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
+                            message.clone(),
+                            outcome,
+                        );
+                        self.show_toast(crate::theme::ToastTone::Error, toast_msg, cx);
+                        let host_name = self.store.peer_display_name(&host_id);
+                        self.maybe_dispatch_native_notification(
+                            NotificationCandidate {
+                                dedup_key: format!("error:{remote_scope}:{submission_id}"),
+                                category: NotificationCategory::TaskFailed,
+                                title: format!("任务异常 · @{host_name}"),
+                                body: message,
+                                target: NotificationJumpTarget::remote(
+                                    host_id,
+                                    None,
+                                    thread_id,
+                                    None,
+                                ),
+                            },
                             window,
                             cx,
-                        )
-                    } else {
-                        super::compose::OptimisticRollbackOutcome::NotApplied
-                    };
-                    let toast_msg = match &outcome {
-                        super::compose::OptimisticRollbackOutcome::RestoredToDraft => {
-                            format!("远端消息发送失败，草稿与附件已恢复：{message}")
-                        }
-                        super::compose::OptimisticRollbackOutcome::QueuedForRetry => {
-                            format!("远端消息发送失败，已保留新草稿并将失败消息退回待发队列：{message}")
-                        }
-                        super::compose::OptimisticRollbackOutcome::StashedForRecovery { .. }
-                        | super::compose::OptimisticRollbackOutcome::StashedForManualTimeoutRecovery {
-                            ..
-                        } => {
-                            format!("远端消息发送失败，已暂存原草稿供恢复：{message}")
-                        }
-                        super::compose::OptimisticRollbackOutcome::NotApplied => {
-                            format!("远端消息发送失败：{message}")
-                        }
-                    };
-                    self.set_submit_contextual_error_with_outcome(
-                        matched.origin_scope,
+                        );
+                    }
+                } else if is_unconfirmed_timeout
+                    && self.keep_timed_out_remote_recovery_unconfirmed(
+                        &submission_id,
                         format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
                         message.clone(),
-                        outcome,
-                    );
-                    self.show_toast(crate::theme::ToastTone::Error, toast_msg, cx);
-                    let host_name = self.store.peer_display_name(&host_id);
-                    self.maybe_dispatch_native_notification(
-                        NotificationCandidate {
-                            dedup_key: format!("error:{remote_scope}:{submission_id}"),
-                            category: NotificationCategory::TaskFailed,
-                            title: format!("任务异常 · @{host_name}"),
-                            body: message,
-                            target: NotificationJumpTarget::remote(
-                                host_id,
-                                None,
-                                thread_id,
-                                None,
-                            ),
-                        },
-                        window,
+                    )
+                {
+                    self.show_toast(
+                        crate::theme::ToastTone::Warning,
+                        format!(
+                            "此前超时的远端请求仍未确认结果（远端可能已受理，不会自动重发）；请核对远端对话后再手动决定是否恢复：{message}"
+                        ),
                         cx,
                     );
-                } else if self.promote_timed_out_remote_recovery_to_failed(
-                    &submission_id,
-                    format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
-                    message.clone(),
-                ) {
+                } else if !is_unconfirmed_timeout
+                    && self.promote_timed_out_remote_recovery_to_failed(
+                        &submission_id,
+                        format!("SendRemoteThreadPrompt({host_id}/{thread_id})"),
+                        message.clone(),
+                    )
+                {
                     self.show_toast(
                         crate::theme::ToastTone::Error,
                         format!("此前超时的远端消息发送失败，原草稿已保留（点击提示条重试可恢复）：{message}"),
+                        cx,
+                    );
+                } else if is_unconfirmed_timeout {
+                    self.show_toast(
+                        crate::theme::ToastTone::Warning,
+                        format!(
+                            "远端插话/发送等待确认超时（远端可能已受理，不会自动重发），请核对远端对话后再决定是否重试：{message}"
+                        ),
                         cx,
                     );
                 } else {

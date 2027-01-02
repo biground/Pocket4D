@@ -5389,7 +5389,8 @@ fn wo211b_r4_p1_03_codex_require_steer_times_out_before_peer_rpc_deadline() {
     });
 
     // Send remote RequireSteer while mock Codex stalls `turn/steer` > 12s ->
-    // MUST explicitly return `409 steer_failed` strictly BEFORE the 15s Peer RPC timeout!
+    // MUST explicitly return `504 steer_timeout_unconfirmed` strictly BEFORE the 15s Peer RPC
+    // timeout (NEVER disguised as confirmed `409 steer_failed`!)
     let started = Instant::now();
     let steer_err = rt.block_on(async {
         let rpc = crate::peer::PeerRpcClient::connect_tcp(&connector, &host.host_id, &host_endpoint)
@@ -5412,14 +5413,18 @@ fn wo211b_r4_p1_03_codex_require_steer_times_out_before_peer_rpc_deadline() {
     let _ = release_tx.send(());
 
     assert_eq!(
-        steer_err.status_code, 409,
-        "slow Codex RequireSteer must settle with 409 steer_failed before 15s Peer RPC timeout, got: {steer_err:?} (elapsed={elapsed:?})"
+        steer_err.status_code, 504,
+        "dispatched slow Codex RequireSteer must settle with 504 steer_timeout_unconfirmed before 15s Peer RPC timeout, got: {steer_err:?} (elapsed={elapsed:?})"
     );
-    assert_eq!(steer_err.code, "steer_failed");
+    assert_eq!(steer_err.code, "steer_timeout_unconfirmed");
     assert!(
-        steer_err.message.contains("timed out"),
-        "expected timeout detail in steer_failed reason, got: {}",
+        steer_err.message.contains("timed out") && steer_err.message.contains("可能已受理"),
+        "expected unconfirmed timeout detail in steer_timeout_unconfirmed reason, got: {}",
         steer_err.message
+    );
+    assert!(
+        is_unconfirmed_remote_prompt_timeout_error(&steer_err, true),
+        "client core must classify 504 steer_timeout_unconfirmed as unconfirmed timeout"
     );
     assert!(
         elapsed >= Duration::from_secs(11) && elapsed < crate::peer::DEFAULT_RPC_CALL_TIMEOUT,
@@ -5434,6 +5439,755 @@ fn wo211b_r4_p1_03_codex_require_steer_times_out_before_peer_rpc_deadline() {
     client.handle.shutdown();
     host.handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo211b_r5_p1_01_acp_old_tool_update_and_historical_events_never_confirm_new_steer() {
+    use super::agy::FixedAgyStatus;
+    use super::prediction::user_turn;
+    use crate::control::control_oneshot;
+    use crate::harness::agy::{AgyClient, AgyEvent, AgySessionUpdate, AgyToolCallUpdate};
+    use crate::harness::agy_background::{AgyNativeStatus, TrackedBackgroundTask};
+    use crate::model::{AgyPlanEntry, AgyPlanStepStatus};
+    use crate::peer::{METHOD_THREAD_SEND, PeerContext, PeerGrantDraft};
+
+    let setup_acp_worker = || {
+        let (mut worker, thread, user, mut agy, _seed_now) = user_turn(HarnessKind::Agy);
+        let tid = thread.id.clone();
+        let mut req = worker
+            .prediction_request(true, &thread, "原始问题", &user)
+            .unwrap();
+        req.nonce = "17d4f30ac8ab0123".into();
+        agy.prediction = TurnPrediction::new(Some(req));
+        agy.in_flight_prompt_ids = HashSet::from([999]);
+        worker.active_agy_turns.insert(tid.clone(), agy);
+        worker.agy_native_reader = Arc::new(FixedAgyStatus(AgyNativeStatus::Idle));
+        worker.agy_factory = Some(Arc::new(|_| {
+            panic!("RequireSteer ACP steer must NEVER fall back to Auto / spawn new client")
+        }));
+
+        let (prompt_seen_tx, prompt_seen_rx) = std::sync::mpsc::channel::<(i64, String)>();
+        let (s2c_cmd_tx, s2c_cmd_rx) = std::sync::mpsc::channel::<Option<serde_json::Value>>();
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let writer_handle = thread::spawn(move || {
+            let mut w = s2c_write;
+            while let Ok(Some(val)) = s2c_cmd_rx.recv() {
+                let s = serde_json::to_string(&val).unwrap();
+                if w.write_all(s.as_bytes()).is_err()
+                    || w.write_all(b"\n").is_err()
+                    || w.flush().is_err()
+                {
+                    break;
+                }
+            }
+            drop(w);
+        });
+        let s2c_cmd_tx_for_reader = s2c_cmd_tx.clone();
+        let reader_handle = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(msg) = serde_json::from_str::<serde_json::Value>(line.trim())
+                    && msg.get("method").and_then(|v| v.as_str()) == Some("session/prompt")
+                {
+                    let req_id = msg.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let text = msg
+                        .pointer("/params/prompt/0/text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let _ = prompt_seen_tx.send((req_id, text));
+                }
+                line.clear();
+            }
+            let _ = s2c_cmd_tx_for_reader.send(None);
+        });
+        let client = AgyClient::from_io(s2c_read, c2s_write);
+        worker.agy_clients.insert(tid.clone(), client);
+        worker.agy_session_ids.insert(tid.clone(), "acp-native-r5".into());
+
+        let now = unix_epoch_ms();
+        let sws_id = "sws-acp-r5-p101".to_string();
+        let _ = worker
+            .db
+            .update_thread_config(&tid, Some("gemini-3-pro"), None, now);
+        worker
+            .db
+            .upsert_shared_workspace(&thread.workspace_id, Some(&sws_id), true, now)
+            .unwrap();
+        let peer_fp = "b".repeat(64);
+        worker
+            .db
+            .upsert_paired_peer(&PairedPeerRecord {
+                host_id: "peer-acp-r5".into(),
+                display_name: "peer-acp-r5".into(),
+                cert_sha256: peer_fp.clone(),
+                endpoints: vec!["127.0.0.1:1".into()],
+                relay_url: None,
+                paired_at_ms: now,
+                revoked: false,
+                updated_at_ms: now,
+            })
+            .unwrap();
+        let mut allowed_models = BTreeMap::new();
+        allowed_models.insert(HarnessKind::Agy, vec!["gemini-3-pro".to_string()]);
+        worker
+            .db
+            .upsert_peer_grant_with_version(
+                "peer-acp-r5",
+                0,
+                &PeerGrantDraft {
+                    allow_all_workspaces: false,
+                    allowed_workspace_ids: vec![sws_id.clone()],
+                    allowed_harnesses: vec![HarnessKind::Agy],
+                    allowed_models,
+                    capabilities: PeerCapabilities::all(),
+                    expires_at_ms: None,
+                },
+                now,
+            )
+            .expect("test peer grant persisted");
+        let ctx = PeerContext {
+            caller_host_id: "peer-acp-r5".into(),
+            caller_fp: peer_fp,
+            conn_id: 1,
+        };
+        (
+            worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        )
+    };
+
+    let make_steer_params = |sws_id: &str, tid: &str, msg: &str| {
+        serde_json::to_value(RemoteThreadSendParams {
+            shared_workspace_id: Some(sws_id.to_string()),
+            thread_id: tid.to_string(),
+            message: msg.to_string(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+            steer: true,
+        })
+        .unwrap()
+    };
+
+    let make_tool_update = |wire_id: &str, name: &str, status: &str| AgyToolCallUpdate {
+        tool_call_id: wire_id.to_string(),
+        name: Some(name.to_string()),
+        title: Some(name.to_string()),
+        kind: Some("execute".to_string()),
+        status: Some(status.to_string()),
+        args: None,
+        raw_output: None,
+        content: Vec::new(),
+        locations: Vec::new(),
+    };
+
+    // Case A (R5-P1-01): Request A starts tool `old`, completes tool `old-done`, owns plan
+    // `plan-old` and background wire `bg-old` -> steer B dispatches -> A completes so B becomes
+    // the sole in-flight prompt -> old `tool_call_update(old, completed)`, replayed historical
+    // `tool_call`s, plan updates, and terminal tool events MUST NOT falsely confirm B -> ACP then
+    // returns JSON-RPC error for B -> remote receives real `409 steer_failed`!
+    {
+        let (
+            mut worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        ) = setup_acp_worker();
+
+        // Request A (999) starts running tool `old`, completes `old-done`, and creates plan `plan-old`.
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::SessionUpdate {
+                session_id: "acp-native-r5".into(),
+                update: AgySessionUpdate::ToolCall(make_tool_update("old", "run_command", "in_progress")),
+            },
+        );
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::SessionUpdate {
+                session_id: "acp-native-r5".into(),
+                update: AgySessionUpdate::ToolCall(make_tool_update("old-done", "read_file", "completed")),
+            },
+        );
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::SessionUpdate {
+                session_id: "acp-native-r5".into(),
+                update: AgySessionUpdate::ToolCall(make_tool_update(
+                    "plan-old",
+                    "update_steps",
+                    "in_progress",
+                )),
+            },
+        );
+        worker
+            .agy_background_trackers
+            .entry(tid.clone())
+            .or_default()
+            .track_wire_task(
+                "bg-old",
+                TrackedBackgroundTask {
+                    task_id: "acp-native-r5/task-1".into(),
+                    task_number: "1".into(),
+                    tool_item_id: "item-bg-1".into(),
+                    tool_name: "run_command".into(),
+                    summary: "bg build".into(),
+                    command: Some("cargo build".into()),
+                    cwd: None,
+                    is_command: true,
+                    timer_duration: None,
+                    spawned_at: Instant::now(),
+                    log_offset: 0,
+                    accumulated_output: String::new(),
+                    started_at: Instant::now(),
+                },
+            );
+
+        // Steer B is dispatched concurrently while A (999) is running.
+        let (reply_tx, reply_rx) = control_oneshot();
+        let reply_handle = thread::spawn(move || reply_rx.recv_timeout(Duration::from_secs(2)));
+        worker.handle_peer_rpc_control_call(
+            &ctx,
+            METHOD_THREAD_SEND,
+            make_steer_params(&sws_id, &tid, "steer-B-must-not-false-confirm"),
+            reply_tx,
+            now,
+        );
+        let (req_b, _) = prompt_seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected steer B session/prompt");
+        assert_eq!(
+            worker.active_agy_turns[&tid].in_flight_prompt_ids,
+            HashSet::from([999, req_b])
+        );
+
+        // Request A (999) completes normally -> steer B is now the sole in-flight prompt!
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 999,
+                session_id: "acp-native-r5".into(),
+                stop_reason: "end_turn".into(),
+                message_id: None,
+                usage: None,
+                error: None,
+            },
+        );
+        assert_eq!(
+            worker.active_agy_turns[&tid].in_flight_prompt_ids,
+            HashSet::from([req_b])
+        );
+
+        // 1) Request A's stale `tool_call_update(toolCallId=old, status=completed)` arrives!
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::SessionUpdate {
+                session_id: "acp-native-r5".into(),
+                update: AgySessionUpdate::ToolUpdate(make_tool_update(
+                    "old",
+                    "run_command",
+                    "completed",
+                )),
+            },
+        );
+        // 2) Unknown wire `tool_call_update` arrives!
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::SessionUpdate {
+                session_id: "acp-native-r5".into(),
+                update: AgySessionUpdate::ToolUpdate(make_tool_update(
+                    "unseen-update-only",
+                    "run_command",
+                    "in_progress",
+                )),
+            },
+        );
+        // 3) Replayed historical `tool_call` on `old`, `old-done`, `bg-old`, `plan-old`,
+        //    plus a plan tool call (`update_steps`) and a terminal tool event!
+        for (label, hist_update) in [
+            ("old", make_tool_update("old", "run_command", "in_progress")),
+            ("old-done", make_tool_update("old-done", "read_file", "in_progress")),
+            ("bg-old", make_tool_update("bg-old", "run_command", "in_progress")),
+            ("plan-old", make_tool_update("plan-old", "update_steps", "in_progress")),
+            ("fresh-plan-call", make_tool_update("fresh-plan-call", "update_steps", "in_progress")),
+            ("bg-terminal-frame", make_tool_update("bg-terminal-frame", "run_command", "completed")),
+        ] {
+            worker.handle_agy_event(
+                tid.clone(),
+                AgyEvent::SessionUpdate {
+                    session_id: "acp-native-r5".into(),
+                    update: AgySessionUpdate::ToolCall(hist_update),
+                },
+            );
+            assert!(
+                worker
+                    .pending_remote_acp_steer_replies
+                    .contains_key(&(tid.clone(), req_b)),
+                "historical/plan/terminal ToolCall '{label}' must NOT prematurely confirm steer B"
+            );
+        }
+        // 4) Plan update arrives!
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::SessionUpdate {
+                session_id: "acp-native-r5".into(),
+                update: AgySessionUpdate::Plan {
+                    entries: vec![AgyPlanEntry {
+                        content: "historical step".into(),
+                        status: AgyPlanStepStatus::Completed,
+                        priority: None,
+                    }],
+                },
+            },
+        );
+
+        thread::sleep(Duration::from_millis(40));
+        assert!(
+            !reply_handle.is_finished(),
+            "old ToolUpdate / historical ToolCall / Plan / terminal tool events MUST NOT prematurely confirm steer B"
+        );
+        assert!(
+            worker
+                .pending_remote_acp_steer_replies
+                .contains_key(&(tid.clone(), req_b)),
+            "steer B must still await real acceptance or rejection"
+        );
+
+        // Now ACP rejects steer B with JSON-RPC error -> remote receives real `409 steer_failed`!
+        s2c_cmd_tx
+            .send(Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_b,
+                "error": { "code": -32001, "message": "steer B rejected by acp" }
+            })))
+            .unwrap();
+        let ev = worker.agy_clients[&tid]
+            .event_receiver()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected PromptCompleted error for steer B");
+        worker.handle_agy_event(tid.clone(), ev);
+
+        match reply_handle.join().unwrap().unwrap().unwrap() {
+            ControlResponse::PeerRpcResult(r) => {
+                assert!(!r.ok, "rejected steer B must fail, got: {r:?}");
+                assert_eq!(r.status_code, 409);
+                assert_eq!(r.error_code.as_deref(), Some("steer_failed"));
+                assert!(
+                    r.error_message
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("steer B rejected by acp"),
+                    "unexpected error message: {:?}",
+                    r.error_message
+                );
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert!(worker.pending_remote_acp_steer_replies.is_empty());
+        let _ = s2c_cmd_tx.send(None);
+        let _ = worker.agy_clients.remove(&tid);
+        let _ = reader_handle.join();
+        let _ = writer_handle.join();
+    }
+
+    // Case B (R5-P1-01 positive check): A strictly fresh, unseen, running, non-plan `ToolCall`
+    // while B is the sole in-flight prompt DOES confirm steer B as `ok: true, steered: true`.
+    {
+        let (
+            mut worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        ) = setup_acp_worker();
+        let (reply_tx, reply_rx) = control_oneshot();
+        let reply_handle = thread::spawn(move || reply_rx.recv_timeout(Duration::from_secs(2)));
+        worker.handle_peer_rpc_control_call(
+            &ctx,
+            METHOD_THREAD_SEND,
+            make_steer_params(&sws_id, &tid, "steer-B-fresh-tool-ack"),
+            reply_tx,
+            now,
+        );
+        let (req_b, _) = prompt_seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected steer B session/prompt");
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 999,
+                session_id: "acp-native-r5".into(),
+                stop_reason: "end_turn".into(),
+                message_id: None,
+                usage: None,
+                error: None,
+            },
+        );
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::SessionUpdate {
+                session_id: "acp-native-r5".into(),
+                update: AgySessionUpdate::ToolCall(make_tool_update(
+                    "brand-new-b-tool",
+                    "read_file",
+                    "in_progress",
+                )),
+            },
+        );
+        match reply_handle.join().unwrap().unwrap().unwrap() {
+            ControlResponse::PeerRpcResult(r) => {
+                assert!(r.ok, "fresh unseen running ToolCall for sole steer B must confirm: {r:?}");
+                assert_eq!(
+                    r.result.as_ref().and_then(|v| v.get("steered")).and_then(|v| v.as_bool()),
+                    Some(true)
+                );
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert!(
+            !worker
+                .pending_remote_acp_steer_replies
+                .contains_key(&(tid.clone(), req_b))
+        );
+        let _ = s2c_cmd_tx.send(None);
+        let _ = worker.agy_clients.remove(&tid);
+        let _ = reader_handle.join();
+        let _ = writer_handle.join();
+    }
+}
+
+#[test]
+fn wo211b_r5_p1_03_acp_dispatched_timeout_returns_504_vs_undispatched_409() {
+    use super::agy::FixedAgyStatus;
+    use super::prediction::user_turn;
+    use crate::control::control_oneshot;
+    use crate::harness::agy::{AgyClient, AgyEvent, AgySessionUpdate};
+    use crate::harness::agy_background::AgyNativeStatus;
+    use crate::peer::{METHOD_THREAD_SEND, PeerContext, PeerGrantDraft};
+
+    assert_eq!(REMOTE_REQUIRE_STEER_TIMEOUT, Duration::from_secs(12));
+
+    let setup_acp = |with_unfinished_frame: bool| {
+        let (mut worker, thread, user, mut agy, _seed_now) = user_turn(HarnessKind::Agy);
+        let tid = thread.id.clone();
+        let mut req = worker
+            .prediction_request(true, &thread, "原始问题", &user)
+            .unwrap();
+        req.nonce = "17d4f30ac8ab0123".into();
+        agy.prediction = TurnPrediction::new(Some(req));
+        agy.in_flight_prompt_ids = HashSet::from([999]);
+        worker.active_agy_turns.insert(tid.clone(), agy);
+        worker.agy_native_reader = Arc::new(FixedAgyStatus(AgyNativeStatus::Idle));
+        worker.agy_factory = Some(Arc::new(|_| {
+            panic!("RequireSteer must never spawn a new ACP client")
+        }));
+
+        let captured_prompts = Arc::new(Mutex::new(Vec::<(i64, String)>::new()));
+        let cap_srv = Arc::clone(&captured_prompts);
+        let (prompt_seen_tx, prompt_seen_rx) = std::sync::mpsc::channel::<(i64, String)>();
+        let (s2c_cmd_tx, s2c_cmd_rx) = std::sync::mpsc::channel::<Option<serde_json::Value>>();
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let writer_handle = thread::spawn(move || {
+            let mut w = s2c_write;
+            while let Ok(Some(val)) = s2c_cmd_rx.recv() {
+                let s = serde_json::to_string(&val).unwrap();
+                if w.write_all(s.as_bytes()).is_err()
+                    || w.write_all(b"\n").is_err()
+                    || w.flush().is_err()
+                {
+                    break;
+                }
+            }
+            drop(w);
+        });
+        let s2c_cmd_tx_for_reader = s2c_cmd_tx.clone();
+        let reader_handle = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(msg) = serde_json::from_str::<serde_json::Value>(line.trim())
+                    && msg.get("method").and_then(|v| v.as_str()) == Some("session/prompt")
+                {
+                    let req_id = msg.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let text = msg
+                        .pointer("/params/prompt/0/text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    cap_srv.lock().unwrap().push((req_id, text.clone()));
+                    let _ = prompt_seen_tx.send((req_id, text));
+                }
+                line.clear();
+            }
+            let _ = s2c_cmd_tx_for_reader.send(None);
+        });
+        let client = AgyClient::from_io(s2c_read, c2s_write);
+        worker.agy_clients.insert(tid.clone(), client);
+        worker.agy_session_ids.insert(tid.clone(), "acp-native-p103".into());
+
+        let now = unix_epoch_ms();
+        let sws_id = "sws-acp-r5-p103".to_string();
+        let _ = worker
+            .db
+            .update_thread_config(&tid, Some("gemini-3-pro"), None, now);
+        worker
+            .db
+            .upsert_shared_workspace(&thread.workspace_id, Some(&sws_id), true, now)
+            .unwrap();
+        let peer_fp = "c".repeat(64);
+        worker
+            .db
+            .upsert_paired_peer(&PairedPeerRecord {
+                host_id: "peer-acp-p103".into(),
+                display_name: "peer-acp-p103".into(),
+                cert_sha256: peer_fp.clone(),
+                endpoints: vec!["127.0.0.1:1".into()],
+                relay_url: None,
+                paired_at_ms: now,
+                revoked: false,
+                updated_at_ms: now,
+            })
+            .unwrap();
+        let mut allowed_models = BTreeMap::new();
+        allowed_models.insert(HarnessKind::Agy, vec!["gemini-3-pro".to_string()]);
+        worker
+            .db
+            .upsert_peer_grant_with_version(
+                "peer-acp-p103",
+                0,
+                &PeerGrantDraft {
+                    allow_all_workspaces: false,
+                    allowed_workspace_ids: vec![sws_id.clone()],
+                    allowed_harnesses: vec![HarnessKind::Agy],
+                    allowed_models,
+                    capabilities: PeerCapabilities::all(),
+                    expires_at_ms: None,
+                },
+                now,
+            )
+            .expect("grant persisted");
+        let ctx = PeerContext {
+            caller_host_id: "peer-acp-p103".into(),
+            caller_fp: peer_fp,
+            conn_id: 1,
+        };
+        if with_unfinished_frame {
+            worker.handle_agy_event(
+                tid.clone(),
+                AgyEvent::SessionUpdate {
+                    session_id: "acp-native-p103".into(),
+                    update: AgySessionUpdate::AgentText {
+                        text: "正文\n⟦SB1:17d4f30ac8ab0123⟧[\"隐藏".into(),
+                        message_id: Some("msg-old".into()),
+                    },
+                },
+            );
+        }
+        (
+            worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            captured_prompts,
+            prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        )
+    };
+
+    let make_steer_params = |sws_id: &str, tid: &str, msg: &str| {
+        serde_json::to_value(RemoteThreadSendParams {
+            shared_workspace_id: Some(sws_id.to_string()),
+            thread_id: tid.to_string(),
+            message: msg.to_string(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+            steer: true,
+        })
+        .unwrap()
+    };
+
+    // Case 1: Undispatched deferred ACP RequireSteer expires in `deferred_steers` ->
+    //         confirmed `409 steer_failed` and NEVER dispatched to ACP (`prompt_calls == 0`)!
+    {
+        let (
+            mut worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            captured_prompts,
+            _prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        ) = setup_acp(true);
+        let (reply_tx, reply_rx) = control_oneshot();
+        worker.handle_peer_rpc_control_call(
+            &ctx,
+            METHOD_THREAD_SEND,
+            make_steer_params(&sws_id, &tid, "acp-undispatched-timeout"),
+            reply_tx,
+            now,
+        );
+        {
+            let turn = worker.active_agy_turns.get_mut(&tid).unwrap();
+            let (_, waiting) = turn.deferred_steers.as_mut().unwrap();
+            waiting[0]
+                .pending_remote_reply
+                .as_mut()
+                .unwrap()
+                .expire_for_test();
+        }
+        worker.prune_expired_remote_acp_steer_replies();
+        match reply_rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap() {
+            ControlResponse::PeerRpcResult(r) => {
+                assert!(!r.ok);
+                assert_eq!(
+                    r.status_code, 409,
+                    "undispatched expired ACP deferred steer must return 409 steer_failed, got: {r:?}"
+                );
+                assert_eq!(r.error_code.as_deref(), Some("steer_failed"));
+                assert!(r.error_message.as_deref().unwrap_or("").contains("未派发"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert!(worker.active_agy_turns[&tid].deferred_steers.is_none());
+        let _ = s2c_cmd_tx.send(None);
+        let _ = worker.agy_clients.remove(&tid);
+        let _ = reader_handle.join();
+        let _ = writer_handle.join();
+        assert!(
+            captured_prompts.lock().unwrap().is_empty(),
+            "expired undispatched deferred steer must never be sent to ACP"
+        );
+    }
+
+    // Case 2: Already-dispatched ACP RequireSteer registered in `pending_remote_acp_steer_replies`
+    //         expires at 12s without acceptance or rejection -> MUST return
+    //         `504 steer_timeout_unconfirmed` (NEVER disguised as confirmed `409 steer_failed`!)
+    {
+        let (
+            mut worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            captured_prompts,
+            prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        ) = setup_acp(false);
+        let (reply_tx, reply_rx) = control_oneshot();
+        worker.handle_peer_rpc_control_call(
+            &ctx,
+            METHOD_THREAD_SEND,
+            make_steer_params(&sws_id, &tid, "acp-dispatched-unconfirmed-timeout"),
+            reply_tx,
+            now,
+        );
+        let (req_id, seen_text) = prompt_seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected dispatched session/prompt");
+        assert_eq!(seen_text, "acp-dispatched-unconfirmed-timeout");
+        worker
+            .pending_remote_acp_steer_replies
+            .get_mut(&(tid.clone(), req_id))
+            .expect("dispatched ACP steer registered in pending map")
+            .expire_for_test();
+        worker.prune_expired_remote_acp_steer_replies();
+        match reply_rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap() {
+            ControlResponse::PeerRpcResult(r) => {
+                assert!(!r.ok);
+                assert_eq!(
+                    r.status_code, 504,
+                    "dispatched ACP steer timeout must return 504 steer_timeout_unconfirmed, got: {r:?}"
+                );
+                assert_eq!(r.error_code.as_deref(), Some("steer_timeout_unconfirmed"));
+                assert!(
+                    r.error_message
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("可能已受理"),
+                    "expected unconfirmed warning in 504 message, got: {:?}",
+                    r.error_message
+                );
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert!(worker.pending_remote_acp_steer_replies.is_empty());
+        let _ = s2c_cmd_tx.send(None);
+        let _ = worker.agy_clients.remove(&tid);
+        let _ = reader_handle.join();
+        let _ = writer_handle.join();
+        assert_eq!(captured_prompts.lock().unwrap().len(), 1);
+    }
+
+    // Case 3: Pure classification invariants for Codex timeout vs rejection and Client RPC mapping.
+    assert!(is_codex_steer_timeout_unconfirmed_error(&HarnessError::new(
+        "JSON-RPC request 'turn/steer' (id=7) timed out after 12000ms"
+    )));
+    assert!(!is_codex_steer_timeout_unconfirmed_error(&HarnessError::new(
+        "failed to enqueue rpc request 'turn/steer': timed out"
+    )));
+    assert!(!is_codex_steer_timeout_unconfirmed_error(&HarnessError::rpc(
+        -32000,
+        "activeTurnNotSteerable timed out"
+    )));
+
+    assert!(is_unconfirmed_remote_prompt_timeout_error(
+        &PeerRpcError::new(504, "steer_timeout_unconfirmed", "already dispatched"),
+        true
+    ));
+    assert!(is_unconfirmed_remote_prompt_timeout_error(
+        &PeerRpcError::new(504, "rpc_timeout", "peer RPC 'thread_send' timed out"),
+        true
+    ));
+    assert!(
+        !is_unconfirmed_remote_prompt_timeout_error(
+            &PeerRpcError::new(504, "rpc_timeout", "get_capabilities timed out"),
+            false
+        ),
+        "pre-send get_capabilities/upload timeout must remain confirmed non-dispatched failure"
+    );
+    assert!(!is_unconfirmed_remote_prompt_timeout_error(
+        &PeerRpcError::new(409, "steer_failed", "no active turn"),
+        true
+    ));
+    assert!(!is_unconfirmed_remote_prompt_timeout_error(
+        &PeerRpcError::new(403, "permission_denied", "allow_steer disabled"),
+        false
+    ));
+    assert!(!is_unconfirmed_remote_prompt_timeout_error(
+        &PeerRpcError::new(501, "remote_steer_unsupported", "legacy host"),
+        false
+    ));
 }
 
 #[test]

@@ -2128,7 +2128,10 @@ pub enum CoreEvent {
         submission_id: String,
     },
     /// Prompt rejected or failed over mTLS `thread_send`, tagged with exact `submission_id` so UI
-    /// correlates direct vs queued submissions without FIFO guessing (`WO-211A`).
+    /// correlates direct vs queued submissions without FIFO guessing (`WO-211A`, `WO-211B` R5-P1-03).
+    /// `is_unconfirmed_timeout` is `true` only when the prompt/steer was already dispatched and
+    /// confirmation timed out (`504` / `steer_timeout_unconfirmed` / post-dispatch `rpc_timeout`),
+    /// so UI routes it to manual-only `UnconfirmedTimeout` recovery instead of confirmed rollback.
     RemotePromptFailed {
         host_id: String,
         thread_id: String,
@@ -2136,6 +2139,7 @@ pub enum CoreEvent {
         submission_id: String,
         message: String,
         is_transport_error: bool,
+        is_unconfirmed_timeout: bool,
     },
     /// New remote thread created authoritatively on the peer host, decoupled from subsequent live
     /// view subscription (`WO-211A`).

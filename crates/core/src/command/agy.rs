@@ -3433,14 +3433,22 @@ impl CoreWorker {
                 }
             };
             if steer_policy == PromptSteerPolicy::RequireSteer
-                && pending_steer_reply
-                    .as_ref()
-                    .is_some_and(PendingRemoteSteerReply::is_caller_gone)
+                && let Some(reply) = pending_steer_reply.as_ref()
             {
-                if let Some(reply) = pending_steer_reply.take() {
-                    reply.disarm();
+                let caller_gone = reply.is_caller_gone();
+                let expired = !caller_gone && reply.is_expired();
+                if caller_gone {
+                    if let Some(reply) = pending_steer_reply.take() {
+                        reply.disarm();
+                    }
+                    return (false, None);
                 }
-                return (false, None);
+                if expired {
+                    if let Some(reply) = pending_steer_reply.take() {
+                        reply.reply_steer_failed("ACP 插话等待超时，未派发");
+                    }
+                    return (false, None);
+                }
             }
             let steer_result = match client.session_prompt_with_images_async(
                 &sid,
@@ -4696,8 +4704,12 @@ impl CoreWorker {
             .retain(|(tid, _), _| tid != local_tid);
     }
 
-    /// Prunes caller-gone or deadline-expired undispatched deferred ACP `RequireSteer` prompts and
-    /// caller-gone in-flight remote ACP steer replies (`WO-211B` R4-P1-03).
+    /// Prunes caller-gone or deadline-expired remote ACP `RequireSteer` replies (`WO-211B`
+    /// R4-P1-03 / R5-P1-03):
+    /// - Undispatched entries still waiting in `deferred_steers` settle with `409 steer_failed`;
+    /// - Already-dispatched in-flight entries in `pending_remote_acp_steer_replies` that reach the
+    ///   12s confirmation budget without acceptance or rejection settle with
+    ///   `504 steer_timeout_unconfirmed` (never disguised as a confirmed `409 steer_failed`).
     pub(super) fn prune_expired_remote_acp_steer_replies(&mut self) {
         self.pending_remote_acp_steer_replies.retain(|_, reply| {
             if reply.is_caller_gone() {
@@ -4706,6 +4718,19 @@ impl CoreWorker {
             }
             true
         });
+        let expired_in_flight: Vec<(String, i64)> = self
+            .pending_remote_acp_steer_replies
+            .iter()
+            .filter(|(_, reply)| reply.is_expired())
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired_in_flight {
+            if let Some(reply) = self.pending_remote_acp_steer_replies.remove(&key) {
+                reply.reply_steer_timeout_unconfirmed(
+                    "ACP 插话请求已派发但等待确认超时，远端可能已受理，请核对远端对话后再决定是否重试",
+                );
+            }
+        }
         for turn in self.active_agy_turns.values_mut() {
             let mut empty_deferred = false;
             if let Some((_, prompts)) = turn.deferred_steers.as_mut() {
@@ -4740,6 +4765,30 @@ impl CoreWorker {
                 turn.deferred_steers = None;
             }
         }
+    }
+
+    /// Returns `true` when `wire_id` already belongs to a tracked in-flight, completed, plan,
+    /// background-task, or native-schedule tool in `local_tid` (`WO-211B` R5-P1-01).
+    fn is_known_agy_tool_wire(&self, local_tid: &str, wire_id: &str) -> bool {
+        if wire_id.trim().is_empty() {
+            return true;
+        }
+        self.agy_inflight_tools_by_wire_id
+            .get(local_tid)
+            .is_some_and(|tools| tools.contains_key(wire_id))
+            || self
+                .active_agy_turns
+                .get(local_tid)
+                .is_some_and(|turn| turn.tools_by_wire_id.contains_key(wire_id))
+            || self
+                .agy_background_trackers
+                .get(local_tid)
+                .is_some_and(|tracker| tracker.has_known_tool_wire(wire_id))
+            || self
+                .watchdog
+                .agy_native_schedule_waits
+                .get(local_tid)
+                .is_some_and(|waits| waits.contains_key(wire_id))
     }
 
     /// Confirms an unsettled remote ACP `RequireSteer` reply upon unambiguous server-side stream
@@ -5133,6 +5182,17 @@ impl CoreWorker {
                         return;
                     }
                     let has_turn = self.active_agy_turns.contains_key(&local_tid);
+                    // WO-211B (R5-P1-01): Compute whether this event is a strictly brand-new,
+                    // unseen, running, non-plan `ToolCall` BEFORE `forget_tool_wire` or tool map
+                    // mutations erase historical wire ownership. `ToolUpdate`, historical/known
+                    // tool wires, plan updates, and terminal/background tool events must NEVER
+                    // confirm a pending remote ACP `RequireSteer`.
+                    let can_confirm_remote_acp_steer = has_turn
+                        && starts_tool
+                        && !incoming.tool_call_id.trim().is_empty()
+                        && incoming.tool_status().is_running()
+                        && !is_agy_plan_tool_call(&incoming)
+                        && !self.is_known_agy_tool_wire(&local_tid, &incoming.tool_call_id);
                     // A fresh foreground tool_call may reuse a previous wire ID.
                     // A tool_call_update must keep the original association.
                     if has_turn
@@ -5160,10 +5220,12 @@ impl CoreWorker {
                             &session_id,
                             now,
                         );
-                        self.confirm_pending_remote_acp_steer_on_sole_stream_evidence(
-                            &local_tid,
-                            &session_id,
-                        );
+                        if can_confirm_remote_acp_steer {
+                            self.confirm_pending_remote_acp_steer_on_sole_stream_evidence(
+                                &local_tid,
+                                &session_id,
+                            );
+                        }
                         if (starts_tool || incoming.tool_status().is_running())
                             && let Some(turn) = self.active_agy_turns.get_mut(&local_tid)
                         {

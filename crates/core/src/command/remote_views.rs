@@ -188,6 +188,7 @@ impl CoreWorker {
                     submission_id,
                     message: err.to_string(),
                     is_transport_error,
+                    is_unconfirmed_timeout: false,
                 });
                 return;
             }
@@ -219,6 +220,7 @@ impl CoreWorker {
         let peer_shared = Arc::clone(&self.peer_shared);
         let rt = self.peer_net.handle();
         rt.spawn(async move {
+            let mut thread_send_attempted = false;
             let result = async {
                 let client = connect_peer_and_report_transport(
                     &connector,
@@ -296,6 +298,7 @@ impl CoreWorker {
                     rpc_params.image_attachments = uploaded_images;
                     rpc_params.file_attachments = uploaded_files;
                 }
+                thread_send_attempted = true;
                 send_remote_thread_prompt_with_fallback(&client, &rpc_params).await
             }
             .await;
@@ -305,6 +308,7 @@ impl CoreWorker {
                 draft_key,
                 draft_version,
                 submission_id,
+                thread_send_attempted,
                 result,
             });
         });
