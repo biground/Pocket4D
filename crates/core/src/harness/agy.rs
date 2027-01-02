@@ -1789,6 +1789,13 @@ impl Drop for AgyConfigUpdateSuppressionGuard {
     }
 }
 
+/// Result of [`AgyClient::session_set_mode`], reporting whether a non-Agy ACP adapter fell back
+/// to `session/set_config_option("mode", ...)` (`P1-R10-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AgySetModeOutcome {
+    pub used_config_option_fallback: bool,
+}
+
 struct PendingAgyServerRequestSlot {
     raw_id: Value,
     cancel_response: ServerRequestResponse,
@@ -2734,7 +2741,11 @@ impl AgyClient {
     /// When `mode_id` selects the local `--dangerously-skip-permissions` launch mode (`WO-002`)
     /// and the running ACP server does not advertise that mode ID in `availableModes`, skips
     /// sending a `session/set_mode` RPC so ACP does not reject it with `-32602`.
-    pub fn session_set_mode(&self, session_id: &str, mode_id: &str) -> Result<(), HarnessError> {
+    pub fn session_set_mode(
+        &self,
+        session_id: &str,
+        mode_id: &str,
+    ) -> Result<AgySetModeOutcome, HarnessError> {
         let effective_mode = if AgyModeOption::is_dangerously_skip_permissions_mode_id(mode_id) {
             if !self.harness.is_agy_native() {
                 return Err(HarnessError::new(format!(
@@ -2748,7 +2759,9 @@ impl AgyClient {
                 if self.writer_tx.is_none() {
                     return Err(HarnessError::new("agy ACP 客户端已关闭"));
                 }
-                return Ok(());
+                return Ok(AgySetModeOutcome {
+                    used_config_option_fallback: false,
+                });
             }
         } else {
             mode_id.trim().to_string()
@@ -2761,11 +2774,13 @@ impl AgyClient {
             }),
             DEFAULT_RPC_TIMEOUT,
         );
+        let mut used_config_option_fallback = false;
         if let Err(err) = rpc_res {
             if !self.harness.is_agy_native()
                 && matches!(err.rpc_code, Some(JSONRPC_METHOD_NOT_FOUND | -32602))
             {
                 let updated = self.session_set_config_option(session_id, "mode", &effective_mode)?;
+                used_config_option_fallback = true;
                 if let Some(mode_opt) = updated
                     .iter()
                     .find(|opt| opt.category.as_deref() == Some("mode") || opt.id == "mode")
@@ -2786,7 +2801,9 @@ impl AgyClient {
             }
         }
         self.set_acp_reported_mode(Some(&effective_mode));
-        Ok(())
+        Ok(AgySetModeOutcome {
+            used_config_option_fallback,
+        })
     }
 
     /// Updates an ACP session configuration option (`session/set_config_option`) and returns
@@ -7947,9 +7964,13 @@ mod tests {
             Some("magpie/group/deepseek-flash")
         );
         // Falls back from -32601 `session/set_mode` to `session/set_config_option("mode", "plan")`.
-        client
+        let mode_outcome = client
             .session_set_mode(&opened.session_id, "plan")
             .expect("mode fallback");
+        assert!(
+            mode_outcome.used_config_option_fallback,
+            "OpenCode -32601 fallback must report used_config_option_fallback=true"
+        );
         let req_id = client
             .session_prompt_async(&opened.session_id, "ping")
             .expect("prompt");

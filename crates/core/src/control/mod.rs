@@ -254,6 +254,12 @@ pub enum ControlRequest {
     InspectAgyLiveOpenedModelFamily {
         thread_id: String,
     },
+    /// Test-only read of `(detached_task_count, running_subagent_count, wake_observing)`
+    /// (`P1-R10-03`).
+    #[cfg(test)]
+    InspectAgyBackgroundCounts {
+        thread_id: String,
+    },
 }
 
 /// Structured reply returned by `CoreWorker` for [`ControlRequest::PeerRpcCall`] (`M6-04`).
@@ -340,6 +346,12 @@ pub enum ControlResponse {
     AgyOptionalString(Option<String>),
     #[cfg(test)]
     AgyPendingInteractionCount(usize),
+    #[cfg(test)]
+    AgyBackgroundCounts {
+        detached_task_count: usize,
+        running_subagent_count: usize,
+        wake_observing: bool,
+    },
 }
 
 /// Error returned by [`ControlClient`] RPC calls.

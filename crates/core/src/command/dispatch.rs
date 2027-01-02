@@ -794,14 +794,42 @@ impl CoreWorker {
         thinking_level: Option<ThinkingLevel>,
         now: i64,
     ) -> Result<Option<CoreEvent>, String> {
-        self.apply_thread_config_update_with_options(
+        let will_update_config = model_id.is_some() || thinking_level.is_some();
+        let _suppress_config_guard = will_update_config
+            .then(|| {
+                self.agy_clients
+                    .get(thread_id)
+                    .map(AgyClient::suppress_config_option_updates)
+            })
+            .flatten();
+        let outcome = self.apply_thread_config_update_with_options(
             thread_id,
-            model_id,
+            model_id.clone(),
             thinking_level,
             ApplyThreadConfigOptions::default(),
             now,
-        )
-        .map(|outcome| outcome.event)
+        )?;
+        // P1-R10-05: Keep local multi-step ACP config updates in parity with remote
+        // `METHOD_UPDATE_THREAD_CONFIG`: after SQLite write succeeds, drain queued independent
+        // events (preserving `current_mode_update`) and gracefully recycle an idle ACP client
+        // while keeping `native_session_id` and committed config/catalog intact. Clients with an
+        // active foreground turn, pending interaction, or confirmed background activity are never
+        // recycled.
+        if outcome.event.is_some() && outcome.agy_override.sent_multi_step_config_rpcs {
+            if self.recycle_idle_agy_client_preserving_committed_config(thread_id, false, now) {
+                self.sample_and_emit_memory();
+            }
+        } else if outcome.event.is_some()
+            && !self.agy_clients.contains_key(thread_id)
+            && will_update_config
+        {
+            self.sync_cached_agy_config_options_after_offline_commit(
+                thread_id,
+                model_id.as_deref(),
+                thinking_level,
+            );
+        }
+        Ok(outcome.event)
     }
 
     pub(super) fn apply_thread_config_update_with_options(
@@ -1672,7 +1700,7 @@ impl CoreWorker {
                         client.session_set_mode(&ensure.session_id, &normalized_mode)
                     });
                 match res {
-                    Ok(()) => {
+                    Ok(_) => {
                         self.touch_agy_activity(&thread.id);
                         self.agy_current_modes
                             .insert(thread.id.clone(), normalized_mode.clone());

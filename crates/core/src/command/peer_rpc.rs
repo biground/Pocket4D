@@ -1731,24 +1731,39 @@ impl CoreWorker {
                     .filter(|s| !s.is_empty());
                 let will_update_config = req.model_id.is_some() || req.thinking_level.is_some();
                 let will_mutate_acp_live = will_update_config || requested_permission_mode.is_some();
-                // P1-R8-01 (WO-211A): Reject ANY remote ACP update that would trigger live
-                // mutations (mode-only, thinking-only, model, or combined) with 409 whenever a
-                // foreground turn or pending user interaction is active — never touch, write DB,
-                // or tear down an active ACP session.
+                // P1-R8-01 / P1-R10-03 (WO-211A): Reject ANY remote ACP update that would trigger
+                // live mutations (mode-only, thinking-only, model, or combined) with 409 whenever
+                // a foreground turn, pending user interaction, or confirmed background activity
+                // (detached task, running subagent, wake observer, native RUNNING, active
+                // delegation/watch) is active — never mutate, write DB, or recycle/interrupt an
+                // active ACP session.
                 if meta.harness.is_acp() && will_mutate_acp_live {
                     let has_active_foreground = self.active_agy_turns.contains_key(&meta.id)
                         || self
                             .pending_agy_interactions
                             .values()
-                            .any(|p| p.local_thread_id == meta.id);
-                    if has_active_foreground {
+                            .any(|p| p.local_thread_id == meta.id)
+                        || self
+                            .agy_clients
+                            .get(&meta.id)
+                            .is_some_and(|c| c.pending_server_request_count() > 0);
+                    let has_active_background =
+                        self.has_active_agy_background_activity(&meta.id, now);
+                    if has_active_foreground || has_active_background {
                         return PeerRpcControlReply::err(
                             409,
                             "config_update_failed",
-                            format!(
-                                "{} 当前会话正在运行回合或存在待处理用户交互，无法立即更新会话配置或执行模式",
-                                meta.harness.label()
-                            ),
+                            if has_active_background && !has_active_foreground {
+                                format!(
+                                    "{} 当前会话仍有后台任务、子代理或唤醒监听运行中，无法立即更新会话配置或执行模式",
+                                    meta.harness.label()
+                                )
+                            } else {
+                                format!(
+                                    "{} 当前会话正在运行回合或存在待处理用户交互，无法立即更新会话配置或执行模式",
+                                    meta.harness.label()
+                                )
+                            },
                         );
                     }
                 }
@@ -1803,6 +1818,7 @@ impl CoreWorker {
                 }
                 let mut acp_mode_guard: Option<AcpModeSwitchGuard> = None;
                 let mut sent_live_acp_mutation = false;
+                let mut total_config_rpc_count = 0usize;
                 if let Some(ref next_mode) = requested_permission_mode
                     && meta.harness.is_acp()
                 {
@@ -1850,8 +1866,15 @@ impl CoreWorker {
                                 .agy_clients
                                 .get(&meta.id)
                                 .is_some_and(|c| c.pending_server_request_count() > 0);
+                        let non_agy_mode_uses_config_option = !meta.harness.is_agy_native()
+                            && self.agy_config_options.get(&meta.id).is_some_and(|opts| {
+                                opts.iter().any(|o| {
+                                    o.category.as_deref() == Some("mode") || o.id == "mode"
+                                })
+                            });
                         let requests_multi_step_config = will_update_config
                             && ((req.model_id.is_some() && req.thinking_level.is_some())
+                                || non_agy_mode_uses_config_option
                                 || self.would_send_multi_step_agy_config_rpcs(
                                     &meta.id,
                                     target_model.as_deref(),
@@ -1879,6 +1902,20 @@ impl CoreWorker {
                             }
                         }
                     }
+                    // P1-R10-01: Execute deferred `session_set_mode(default)` for skip-permissions
+                    // cold-resume ONLY AFTER the pre-mutation 409 guard passes and suppression
+                    // guards are active.
+                    if ensure.needs_reset_to_default_for_skip
+                        && let Some(client) = self.agy_clients.get(&meta.id)
+                    {
+                        sent_live_acp_mutation = true;
+                        if let Ok(reset_outcome) = client
+                            .session_set_mode(&ensure.session_id, crate::model::AGY_MODE_DEFAULT)
+                            && reset_outcome.used_config_option_fallback
+                        {
+                            total_config_rpc_count += 1;
+                        }
+                    }
                     if self.agy_clients.contains_key(&meta.id) {
                         sent_live_acp_mutation = true;
                     }
@@ -1892,17 +1929,25 @@ impl CoreWorker {
                             ))
                         })
                         .and_then(|client| client.session_set_mode(&ensure.session_id, next_mode));
-                    if let Err(err) = set_mode_res {
-                        rollback_acp_on_failure(
-                            self,
-                            ensure.spawned_new_client,
-                            sent_live_acp_mutation,
-                        );
-                        return PeerRpcControlReply::err(
-                            400,
-                            "config_update_failed",
-                            err.message,
-                        );
+                    let mode_outcome = match set_mode_res {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            rollback_acp_on_failure(
+                                self,
+                                ensure.spawned_new_client,
+                                sent_live_acp_mutation,
+                            );
+                            return PeerRpcControlReply::err(
+                                400,
+                                "config_update_failed",
+                                err.message,
+                            );
+                        }
+                    };
+                    // P1-R10-02: Non-Agy adapters falling back from `session/set_mode` to
+                    // `session/set_config_option("mode", ...)` count toward multi-step config RPCs.
+                    if mode_outcome.used_config_option_fallback {
+                        total_config_rpc_count += 1;
                     }
                     acp_mode_guard = Some(AcpModeSwitchGuard {
                         spawned_new_client: ensure.spawned_new_client,
@@ -1914,7 +1959,6 @@ impl CoreWorker {
                 let mut pending_config_event: Option<CoreEvent> = None;
                 let mut pending_agy_catalog_opts: Option<Vec<AgyConfigOption>> = None;
                 let mut pending_agy_catalog_model: Option<String> = None;
-                let mut sent_multi_step_config_rpcs = false;
                 let mut deferred_config_family_reset: Option<DeferredAgyModelFamilyReset> = None;
                 if will_update_config {
                     let spawned_temp_acp = acp_mode_guard
@@ -1949,8 +1993,7 @@ impl CoreWorker {
                         Ok(mut outcome) => {
                             pending_config_event = outcome.event;
                             sent_live_acp_mutation |= outcome.agy_override.sent_live_mutation_rpc;
-                            sent_multi_step_config_rpcs |=
-                                outcome.agy_override.sent_multi_step_config_rpcs;
+                            total_config_rpc_count += outcome.agy_override.live_config_rpc_count;
                             deferred_config_family_reset =
                                 outcome.deferred_model_family_reset.take();
                             // P1-R5-02: Merge updated catalog into deferred ensure commit so we
@@ -2028,9 +2071,13 @@ impl CoreWorker {
                 let reset_model_family =
                     ensure_reset_model_family || deferred_config_family_reset.is_some();
 
-                // P1-R9 safety invariant: before committing a multi-step config update that will
-                // gracefully recycle the idle ACP client, verify zero bidirectional interactions
-                // arrived mid-flight so recycling can never orphan a pending server request.
+                // P1-R9 / P1-R10-02 / P1-R10-03 safety invariant: before committing a multi-step
+                // config update (`>= 2` live `session/set_config_option` calls including any
+                // non-Agy `session/set_mode` fallback) that will gracefully recycle the idle ACP
+                // client, verify zero bidirectional interactions and zero confirmed background
+                // activity arrived mid-flight so recycling can never orphan pending requests or
+                // interrupt background tasks/subagents.
+                let sent_multi_step_config_rpcs = total_config_rpc_count >= 2;
                 if sent_multi_step_config_rpcs {
                     let has_pending_bidir = acp_mode_guard
                         .as_ref()
@@ -2046,17 +2093,26 @@ impl CoreWorker {
                             .pending_agy_interactions
                             .values()
                             .any(|p| p.local_thread_id == meta.id);
-                    if has_pending_bidir {
+                    let has_active_background =
+                        self.has_active_agy_background_activity(&meta.id, now);
+                    if has_pending_bidir || has_active_background {
                         let spawned_new =
                             acp_mode_guard.take().is_some_and(|g| g.spawned_new_client);
                         rollback_acp_on_failure(self, spawned_new, sent_live_acp_mutation);
                         return PeerRpcControlReply::err(
                             409,
                             "config_update_failed",
-                            format!(
-                                "{} 会话在多步配置更新期间收到待处理用户交互，配置更新已回滚",
-                                meta.harness.label()
-                            ),
+                            if has_active_background && !has_pending_bidir {
+                                format!(
+                                    "{} 会话在多步配置更新期间检测到活跃后台任务或子代理，配置更新已回滚",
+                                    meta.harness.label()
+                                )
+                            } else {
+                                format!(
+                                    "{} 会话在多步配置更新期间收到待处理用户交互，配置更新已回滚",
+                                    meta.harness.label()
+                                )
+                            },
                         );
                     }
                 }
@@ -2198,16 +2254,29 @@ impl CoreWorker {
                         target_thinking,
                     );
                 }
-                // P1-R8-02 / P1-R9: After a committed multi-step (`model` + `thought_level`) ACP
-                // config update, gracefully recycle the idle ACP subprocess while preserving
-                // SQLite persistence (`native_session_id`, config, mode) and the committed
-                // in-memory config/catalog snapshots. Closing its stdout reader & event channel
-                // physically prevents any late step-1 intermediate notification from arriving
-                // post-commit, while single-step updates keep hot clients alive.
+                // P1-R8-02 / P1-R9 / P1-R10-02 / P1-R10-03 / P1-R10-04: After a committed
+                // multi-step ACP config update (`>= 2` live `session/set_config_option` calls),
+                // non-blockingly drain & dispatch queued independent events (preserving
+                // `current_mode_update` when this request did not change mode), then gracefully
+                // recycle the idle ACP subprocess while preserving SQLite persistence
+                // (`native_session_id`, config, mode) and the committed in-memory config/catalog
+                // snapshots. Closing its stdout reader & event channel physically prevents any
+                // late step-1 intermediate notification from arriving post-commit, while
+                // single-step updates keep hot clients alive.
+                let mut recycled_idle_client = false;
                 if sent_multi_step_config_rpcs {
-                    self.recycle_idle_agy_client_preserving_committed_config(&meta.id);
+                    recycled_idle_client = self.recycle_idle_agy_client_preserving_committed_config(
+                        &meta.id,
+                        requested_permission_mode.is_some(),
+                        now,
+                    );
+                    if requested_permission_mode.is_none()
+                        && let Ok(Some(refreshed)) = self.db.get_thread_metadata(&meta.id, now)
+                    {
+                        effective_permission_mode = refreshed.permission_mode;
+                    }
                 }
-                if committed_deferred_agy_ensure || sent_multi_step_config_rpcs {
+                if committed_deferred_agy_ensure || recycled_idle_client {
                     self.sample_and_emit_memory();
                 }
                 if emit_codex_next_turn_notice {

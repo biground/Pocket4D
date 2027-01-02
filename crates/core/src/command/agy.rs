@@ -1138,13 +1138,85 @@ impl CoreWorker {
     }
 
     /// Gracefully closes and removes an idle ACP client subprocess after a committed multi-step
-    /// (`model` + `thought_level`) config update while preserving SQLite persistence
-    /// (`native_session_id`, `model_id`, `thinking_level`, `permission_mode`) and the committed
-    /// in-memory config/catalog snapshots (`agy_config_options`, `agy_current_modes`,
-    /// `agy_available_models`). Closing the idle process physically shuts down its stdout reader
-    /// and event channel so late step-1 intermediate `config_option_update` notifications can
-    /// never arrive post-commit (`P1-R8-02`, `P1-R9`).
-    pub(super) fn recycle_idle_agy_client_preserving_committed_config(&mut self, local_tid: &str) {
+    /// config update while preserving SQLite persistence (`native_session_id`, `model_id`,
+    /// `thinking_level`, `permission_mode`) and the committed in-memory config/catalog snapshots
+    /// (`agy_config_options`, `agy_current_modes`, `agy_available_models`). Closing the idle
+    /// process physically shuts down its stdout reader and event channel so late step-1
+    /// intermediate `config_option_update` notifications can never arrive post-commit
+    /// (`P1-R8-02`, `P1-R9`).
+    ///
+    /// Before closing/removing the client (`P1-R10-03`, `P1-R10-04`):
+    /// 1) Refuses to recycle if any foreground turn, pending user interaction, pending server
+    ///    request, or confirmed background activity (detached task, subagent, wake observer,
+    ///    native `RUNNING` status, active delegation/watch) is active.
+    /// 2) Non-blockingly drains (`try_recv`) queued events from the client's event receiver:
+    ///    skips `ConfigUpdate` (and `ModeUpdate` only when `skip_mode_updates` is `true`) and
+    ///    forwards every remaining independent event (such as an independent `current_mode_update`
+    ///    received during a pure `model + thinking` update) in FIFO order to `handle_agy_event`.
+    /// 3) Re-checks idle/background safety after draining so any newly arrived interaction or
+    ///    background activity keeps the live client intact.
+    ///
+    /// Returns `true` when the idle client was recycled, or `false` if skipped / already absent.
+    pub(super) fn recycle_idle_agy_client_preserving_committed_config(
+        &mut self,
+        local_tid: &str,
+        skip_mode_updates: bool,
+        now: i64,
+    ) -> bool {
+        let is_busy = |this: &Self| {
+            this.active_agy_turns.contains_key(local_tid)
+                || this
+                    .pending_agy_interactions
+                    .values()
+                    .any(|p| p.local_thread_id == local_tid)
+                || this
+                    .agy_clients
+                    .get(local_tid)
+                    .is_some_and(|c| c.pending_server_request_count() > 0)
+                || this
+                    .agy_aborted_prompt_ids
+                    .get(local_tid)
+                    .is_some_and(|ids| !ids.is_empty())
+                || this
+                    .agy_lifecycles
+                    .get(local_tid)
+                    .is_some_and(|q| q.queued_prompt_count() > 0)
+                || this
+                    .agy_inflight_tools_by_wire_id
+                    .get(local_tid)
+                    .is_some_and(|tools| !tools.is_empty())
+                || this.has_active_agy_background_activity(local_tid, now)
+        };
+        if !self.agy_clients.contains_key(local_tid) || is_busy(self) {
+            return false;
+        }
+
+        let mut queued_events = Vec::new();
+        if let Some(client) = self.agy_clients.get(local_tid) {
+            let rx = client.event_receiver();
+            while let Ok(ev) = rx.try_recv() {
+                queued_events.push(ev);
+            }
+        }
+        for ev in queued_events {
+            match &ev {
+                AgyEvent::SessionUpdate {
+                    update: AgySessionUpdate::ConfigUpdate { .. },
+                    ..
+                } => continue,
+                AgyEvent::SessionUpdate {
+                    update: AgySessionUpdate::ModeUpdate { .. },
+                    ..
+                } if skip_mode_updates => continue,
+                _ => {}
+            }
+            self.handle_agy_event(local_tid.to_string(), ev);
+        }
+
+        if !self.agy_clients.contains_key(local_tid) || is_busy(self) {
+            return false;
+        }
+
         let harness = self
             .agy_clients
             .get(local_tid)
@@ -1168,6 +1240,7 @@ impl CoreWorker {
             // single-step update cleanly cold-resumes via `session/load`.
             let _ = client.shutdown(Duration::from_secs(2));
         }
+        true
     }
 
     /// Predicts whether `apply_agy_config_overrides_with_options` would dispatch a `model` RPC
@@ -1324,18 +1397,20 @@ impl CoreWorker {
             .map(|(client, sid)| (client.launched_with_skip_permissions(), sid.clone()));
 
         if let Some((launched_with_skip, sid)) = existing_live {
-            // Never kill or mutate an active turn or pending user interaction mid-flight:
-            // under remote deferred mode probing (`P1-R8-01`), reject immediately before any
-            // fast-path reuse or restart; for local foreground flows, keep reusing the live
-            // client cleanly until idle.
+            // Never kill or mutate an active turn, pending user interaction, or confirmed
+            // background activity mid-flight: under remote deferred mode probing (`P1-R8-01`,
+            // `P1-R10-03`), reject immediately before any fast-path reuse or restart; for local
+            // foreground flows, keep reusing the live client cleanly until idle.
             let has_active_foreground = self.active_agy_turns.contains_key(local_tid)
                 || self
                     .pending_agy_interactions
                     .values()
                     .any(|p| p.local_thread_id == local_tid);
-            if mode_probe_defer_side_effects && has_active_foreground {
+            if mode_probe_defer_side_effects
+                && (has_active_foreground || self.has_active_agy_background_activity(local_tid, now))
+            {
                 return Err(HarnessError::new(format!(
-                    "{harness_label} 当前会话正在运行回合或存在待处理用户交互，无法立即更新会话配置或执行模式"
+                    "{harness_label} 当前会话正在运行回合、存在待处理用户交互或后台活动，无法立即更新会话配置或执行模式"
                 )));
             }
             let live_family = self
@@ -1350,6 +1425,7 @@ impl CoreWorker {
                     cold_resumed: false,
                     reset_for_model_family: false,
                     spawned_new_client: false,
+                    needs_reset_to_default_for_skip: false,
                     deferred_commit: None,
                 });
             }
@@ -1360,6 +1436,7 @@ impl CoreWorker {
                     cold_resumed: false,
                     reset_for_model_family: false,
                     spawned_new_client: false,
+                    needs_reset_to_default_for_skip: false,
                     deferred_commit: None,
                 });
             }
@@ -1729,9 +1806,11 @@ impl CoreWorker {
             .as_deref()
             .is_none_or(|m| m.eq_ignore_ascii_case(default_mode_id));
 
+        let mut needs_reset_to_default_for_skip = false;
         if let Some(explicit_skip) = skip_permissions_override {
-            // Caller (`SetAgySessionMode`) is explicitly transitioning the session mode right
-            // after this ensure returns; never re-apply stale persisted mode over the transition.
+            // Caller (`SetAgySessionMode` / remote `update_thread_config`) is explicitly
+            // transitioning the session mode right after this ensure returns; never re-apply stale
+            // persisted mode over the transition.
             if explicit_skip {
                 // Switching INTO skip-permissions: if `session/load` carried over a non-default
                 // ACP mode (such as `plan`), reset ACP back to `default` so full-access works cleanly.
@@ -1745,9 +1824,13 @@ impl CoreWorker {
                         .as_deref()
                         .is_some_and(AgyModeOption::is_dangerously_skip_permissions_mode_id)
                 {
-                    let _suppress = mode_probe_defer_side_effects
-                        .then(|| client.suppress_mode_updates());
-                    let _ = client.session_set_mode(&sid, crate::model::AGY_MODE_DEFAULT);
+                    if mode_probe_defer_side_effects {
+                        // P1-R10-01: Defer `session_set_mode(default)` until after the outer
+                        // pre-mutation 409 bidirectional-interaction guard passes.
+                        needs_reset_to_default_for_skip = true;
+                    } else {
+                        let _ = client.session_set_mode(&sid, crate::model::AGY_MODE_DEFAULT);
+                    }
                 }
             } else if !mode_probe_defer_side_effects
                 && let Some(confirmed) = reported_mode
@@ -1805,7 +1888,7 @@ impl CoreWorker {
                 // non-Agy ACP harnesses do not redundantly call `session_set_mode` on their default mode.
                 if reported_is_default_or_none {
                     match client.session_set_mode(&sid, persisted_mode) {
-                        Ok(()) => {
+                        Ok(_) => {
                             let confirmed = persisted_mode.clone();
                             self.agy_current_modes
                                 .insert(local_tid.to_string(), confirmed.clone());
@@ -1993,6 +2076,7 @@ impl CoreWorker {
             cold_resumed: is_cold_resume,
             reset_for_model_family,
             spawned_new_client: true,
+            needs_reset_to_default_for_skip,
             deferred_commit,
         })
     }
@@ -2465,6 +2549,7 @@ impl CoreWorker {
         })();
 
         let sent_live_mutation_rpc = live_config_rpc_count > 0;
+        outcome.live_config_rpc_count = live_config_rpc_count;
         outcome.sent_live_mutation_rpc = sent_live_mutation_rpc;
         outcome.sent_multi_step_config_rpcs = live_config_rpc_count >= 2;
         if let Err(err) = apply_res {
@@ -2808,6 +2893,7 @@ impl CoreWorker {
                 cold_resumed,
                 reset_for_model_family,
                 spawned_new_client: _,
+                needs_reset_to_default_for_skip: _,
                 deferred_commit: _,
             } = self
                 .ensure_agy_client_for_thread(

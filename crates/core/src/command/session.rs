@@ -278,6 +278,23 @@ impl CoreWorker {
                     .map(|f| f.code().to_string());
                 Ok(ControlResponse::AgyOptionalString(family))
             }
+            #[cfg(test)]
+            ControlRequest::InspectAgyBackgroundCounts { thread_id } => {
+                let tracker = self.agy_background_trackers.get(&thread_id);
+                let detached_task_count =
+                    tracker.map_or(0, AgyBackgroundTracker::active_task_count);
+                let running_subagent_count =
+                    tracker.map_or(0, AgyBackgroundTracker::running_subagent_count);
+                let wake_observing = self
+                    .agy_wake_observers
+                    .get(&thread_id)
+                    .is_some_and(AgyWakeObserver::is_observing);
+                Ok(ControlResponse::AgyBackgroundCounts {
+                    detached_task_count,
+                    running_subagent_count,
+                    wake_observing,
+                })
+            }
         };
         let _ = reply_tx.send(response);
     }

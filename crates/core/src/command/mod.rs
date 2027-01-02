@@ -872,6 +872,25 @@ impl CoreHandle {
         }
     }
 
+    /// Reads `(detached_task_count, running_subagent_count, wake_observing)` for `thread_id`
+    /// (`P1-R10-03`).
+    #[cfg(test)]
+    pub fn test_agy_background_counts(&self, thread_id: &str) -> (usize, usize, bool) {
+        match self.control.call(
+            crate::control::ControlRequest::InspectAgyBackgroundCounts {
+                thread_id: thread_id.to_string(),
+            },
+            Duration::from_secs(5),
+        ) {
+            Ok(crate::control::ControlResponse::AgyBackgroundCounts {
+                detached_task_count,
+                running_subagent_count,
+                wake_observing,
+            }) => (detached_task_count, running_subagent_count, wake_observing),
+            other => panic!("unexpected InspectAgyBackgroundCounts response: {other:?}"),
+        }
+    }
+
     /// Overrides the outbound webhook HTTP client used by the MCP gateway (for deterministic
     /// loopback integration tests; production defaults to SSRF-hardened [`crate::mcp_bridge::ProductionWebhookClient`]).
     pub fn set_mcp_bridge_webhook_client(
@@ -1126,6 +1145,29 @@ impl CoreRuntime {
         )
     }
 
+    /// Spawns a file-backed core runtime with explicit Harness factories and additional non-Agy
+    /// ACP harness factories (e.g. `OpenCode`, `QwenCode`) for deterministic in-process tests.
+    #[cfg(test)]
+    pub fn spawn_file_with_all_and_acp_factories(
+        db_path: PathBuf,
+        config: CoreRuntimeConfig,
+        codex_factory: Option<CodexClientFactory>,
+        pi_factory: Option<PiClientFactory>,
+        agy_factory: Option<AgyClientFactory>,
+        extra_acp_factories: BTreeMap<HarnessKind, AgyClientFactory>,
+    ) -> CoreHandle {
+        Self::spawn_inner_with_extra_acp(
+            DbSource::File(db_path),
+            config,
+            codex_factory,
+            None,
+            pi_factory,
+            agy_factory,
+            None,
+            extra_acp_factories,
+        )
+    }
+
     fn spawn_inner(
         source: DbSource,
         config: CoreRuntimeConfig,
@@ -1134,6 +1176,29 @@ impl CoreRuntime {
         pi_factory: Option<PiClientFactory>,
         agy_factory: Option<AgyClientFactory>,
         agy_native_reader: Option<Arc<dyn AgyNativeStateReader>>,
+    ) -> CoreHandle {
+        Self::spawn_inner_with_extra_acp(
+            source,
+            config,
+            codex_factory,
+            codex_review_factory,
+            pi_factory,
+            agy_factory,
+            agy_native_reader,
+            BTreeMap::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_inner_with_extra_acp(
+        source: DbSource,
+        config: CoreRuntimeConfig,
+        codex_factory: Option<CodexClientFactory>,
+        codex_review_factory: Option<CodexClientFactory>,
+        pi_factory: Option<PiClientFactory>,
+        agy_factory: Option<AgyClientFactory>,
+        agy_native_reader: Option<Arc<dyn AgyNativeStateReader>>,
+        extra_acp_factories: BTreeMap<HarnessKind, AgyClientFactory>,
     ) -> CoreHandle {
         let cmd_cap = config.command_channel_capacity.max(1);
         let ev_cap = config.event_channel_capacity.max(1);
@@ -1184,6 +1249,9 @@ impl CoreRuntime {
             if let Some(factory) = acp_factory_from_mode(kind, mode) {
                 acp_factories.insert(kind, factory);
             }
+        }
+        for (kind, factory) in extra_acp_factories {
+            acp_factories.insert(kind, factory);
         }
         let agy_native_reader = agy_native_reader
             .unwrap_or_else(|| Arc::new(FsAgyNativeStateReader::new(config.agy_native_home)));
@@ -1726,6 +1794,11 @@ struct AgyEnsureOutcome {
     cold_resumed: bool,
     reset_for_model_family: bool,
     spawned_new_client: bool,
+    /// Set when `mode_probe_defer_side_effects == true` cold-resumes into
+    /// `dangerously-skip-permissions` from a non-default ACP mode (such as `plan`), so the
+    /// caller executes `session_set_mode(AGY_MODE_DEFAULT)` ONLY after its pre-mutation 409
+    /// bidirectional-interaction check passes (`P1-R10-01`).
+    needs_reset_to_default_for_skip: bool,
     deferred_commit: Option<DeferredAgyEnsureCommit>,
 }
 
@@ -1756,6 +1829,9 @@ pub(super) struct AgyConfigOverrideOutcome {
     pub updated_config_options: Option<Vec<AgyConfigOption>>,
     /// Latest confirmed active model ID (if switched or verified during this pass).
     pub updated_current_model: Option<String>,
+    /// Number of live `session/set_config_option` RPCs dispatched during this override pass
+    /// (`P1-R10-02`).
+    pub live_config_rpc_count: usize,
     /// Set whenever at least one live mutating ACP RPC (`session/set_config_option`) was
     /// dispatched during this override pass (`P1-R7-03`, `P1-R7-04`).
     pub sent_live_mutation_rpc: bool,
