@@ -172,6 +172,7 @@ impl CoreWorker {
 
         self.poll_codex_interrupts(now);
         self.poll_timed_out_codex_compactions(now);
+        self.prune_expired_remote_acp_steer_replies();
         self.tick_agy_background_and_wake_observers(now);
         self.check_quota_recovery_banners(now);
         self.drain_all_pending_watches(now);
@@ -2193,6 +2194,7 @@ pub(super) fn run_worker_loop(
         agy_pending_mode_restore: HashMap::new(),
         agy_pending_recycle_threads: HashMap::new(),
         active_agy_turns: HashMap::new(),
+        pending_remote_acp_steer_replies: HashMap::new(),
         agy_inflight_tools_by_wire_id: HashMap::new(),
         agy_aborted_prompt_ids: HashMap::new(),
         pending_agy_interactions: HashMap::new(),

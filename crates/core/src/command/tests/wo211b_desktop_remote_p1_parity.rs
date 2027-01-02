@@ -4352,7 +4352,17 @@ fn wo211b_r2_p1_02_acp_delayed_steer_preserves_require_steer_and_returns_real_re
     use crate::control::control_oneshot;
     use crate::peer::{METHOD_LIST_SHARED_WORKSPACES, PeerContext};
 
-    let setup_delayed_acp_worker = || {
+    #[derive(Clone, Copy)]
+    enum MockAcpAction {
+        /// Hold `s2c_write` open and let the test drive responses manually via channel.
+        Manual,
+        /// Immediately close `s2c_write` after receiving `session/prompt` (simulated crash/disconnect).
+        DisconnectOnPrompt,
+    }
+
+    let setup_acp_worker = |with_unfinished_frame: bool,
+                            extra_in_flight: Option<i64>,
+                            action: MockAcpAction| {
         let (mut worker, thread, user, mut agy, _seed_now) = user_turn(HarnessKind::Agy);
         let tid = thread.id.clone();
         let mut req = worker
@@ -4360,34 +4370,59 @@ fn wo211b_r2_p1_02_acp_delayed_steer_preserves_require_steer_and_returns_real_re
             .unwrap();
         req.nonce = "17d4f30ac8ab0123".into();
         agy.prediction = TurnPrediction::new(Some(req));
-        agy.in_flight_prompt_ids = HashSet::from([999]);
+        let mut in_flight = HashSet::from([999]);
+        if let Some(other) = extra_in_flight {
+            in_flight.insert(other);
+        }
+        agy.in_flight_prompt_ids = in_flight;
         worker.active_agy_turns.insert(tid.clone(), agy);
         worker.agy_native_reader = Arc::new(FixedAgyStatus(AgyNativeStatus::Idle));
         worker.agy_factory = Some(Arc::new(|_| {
-            panic!("RequireSteer delayed ACP steer must NEVER fall back to Auto / spawn new client")
+            panic!("RequireSteer ACP steer must NEVER fall back to Auto / spawn new client")
         }));
 
-        let captured_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_prompts = Arc::new(Mutex::new(Vec::<(i64, String)>::new()));
         let cap_srv = Arc::clone(&captured_prompts);
+        let (prompt_seen_tx, prompt_seen_rx) = std::sync::mpsc::channel::<(i64, String)>();
+        let (s2c_cmd_tx, s2c_cmd_rx) = std::sync::mpsc::channel::<Option<serde_json::Value>>();
         let (c2s_read, c2s_write) = std::io::pipe().unwrap();
         let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let writer_handle = thread::spawn(move || {
+            let mut w = s2c_write;
+            while let Ok(Some(val)) = s2c_cmd_rx.recv() {
+                let s = serde_json::to_string(&val).unwrap();
+                if w.write_all(s.as_bytes()).is_err()
+                    || w.write_all(b"\n").is_err()
+                    || w.flush().is_err()
+                {
+                    break;
+                }
+            }
+            drop(w);
+        });
+        let s2c_cmd_tx_for_reader = s2c_cmd_tx.clone();
         let reader_handle = thread::spawn(move || {
-            let _keep_s2c_writer = s2c_write;
             let mut br = BufReader::new(c2s_read);
             let mut line = String::new();
             while br.read_line(&mut line).unwrap_or(0) > 0 {
                 if let Ok(msg) = serde_json::from_str::<serde_json::Value>(line.trim())
                     && msg.get("method").and_then(|v| v.as_str()) == Some("session/prompt")
                 {
+                    let req_id = msg.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                     let text = msg
                         .pointer("/params/prompt/0/text")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    cap_srv.lock().unwrap().push(text);
+                    cap_srv.lock().unwrap().push((req_id, text.clone()));
+                    let _ = prompt_seen_tx.send((req_id, text));
+                    if matches!(action, MockAcpAction::DisconnectOnPrompt) {
+                        let _ = s2c_cmd_tx_for_reader.send(None);
+                    }
                 }
                 line.clear();
             }
+            let _ = s2c_cmd_tx_for_reader.send(None);
         });
         let client = AgyClient::from_io(s2c_read, c2s_write);
         worker.agy_clients.insert(tid.clone(), client);
@@ -4440,18 +4475,39 @@ fn wo211b_r2_p1_02_acp_delayed_steer_preserves_require_steer_and_returns_real_re
             conn_id: 1,
         };
 
-        // Emit an unclosed prediction frame so the next steer enters `deferred_steers`.
-        worker.handle_agy_event(
-            tid.clone(),
-            AgyEvent::SessionUpdate {
-                session_id: "acp-native-1".into(),
-                update: AgySessionUpdate::AgentText {
-                    text: "正文\n⟦SB1:17d4f30ac8ab0123⟧[\"隐藏".into(),
-                    message_id: Some("msg-old".into()),
+        if with_unfinished_frame {
+            // Emit an unclosed prediction frame owned by 999 so the next steer enters `deferred_steers`.
+            worker.handle_agy_event(
+                tid.clone(),
+                AgyEvent::SessionUpdate {
+                    session_id: "acp-native-1".into(),
+                    update: AgySessionUpdate::AgentText {
+                        text: "正文\n⟦SB1:17d4f30ac8ab0123⟧[\"隐藏".into(),
+                        message_id: Some("msg-old".into()),
+                    },
                 },
-            },
-        );
-        (worker, tid, sws_id, ctx, now, captured_prompts, reader_handle)
+            );
+        }
+        (
+            worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            captured_prompts,
+            prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        )
+    };
+
+    let pump_one_agy_event = |worker: &mut CoreWorker, tid: &str| {
+        let ev = worker.agy_clients[tid]
+            .event_receiver()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected AgyEvent from mock ACP transport");
+        worker.handle_agy_event(tid.to_string(), ev);
     };
 
     let make_steer_params = |sws_id: &str, tid: &str, msg: &str| {
@@ -4468,11 +4524,22 @@ fn wo211b_r2_p1_02_acp_delayed_steer_preserves_require_steer_and_returns_real_re
         .unwrap()
     };
 
-    // Case 1: Deferred ACP RequireSteer suspends reply without blocking CoreWorker, then replies
-    //         `{ ok: true, steered: true }` ONLY once the owner settles and real steer succeeds.
+    // Case 1a (R4-P1-01): Deferred ACP RequireSteer suspends reply both while queued AND after
+    //         `session/prompt` enqueue, replying `{ ok: true, steered: true }` ONLY once ACP
+    //         returns a real JSON-RPC success response for that `request_id`.
     {
-        let (mut worker, tid, sws_id, ctx, now, captured_prompts, reader_handle) =
-            setup_delayed_acp_worker();
+        let (
+            mut worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            captured_prompts,
+            prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        ) = setup_acp_worker(true, None, MockAcpAction::Manual);
         let (reply_tx, reply_rx) = control_oneshot();
         let reply_handle = thread::spawn(move || reply_rx.recv_timeout(Duration::from_secs(2)));
         worker.handle_peer_rpc_control_call(
@@ -4482,7 +4549,7 @@ fn wo211b_r2_p1_02_acp_delayed_steer_preserves_require_steer_and_returns_real_re
             reply_tx,
             now,
         );
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(40));
         if reply_handle.is_finished() {
             panic!(
                 "deferred ACP steer MUST NOT reply before real dispatch, got: {:?}",
@@ -4505,7 +4572,8 @@ fn wo211b_r2_p1_02_acp_delayed_steer_preserves_require_steer_and_returns_real_re
             other => panic!("unexpected list_shared_workspaces response: {other:?}"),
         }
 
-        // Settle owner prompt normally -> deferred RequireSteer dispatches on existing ACP client!
+        // Settle owner prompt normally -> deferred RequireSteer writes `session/prompt` to ACP,
+        // but MUST STILL wait for real ACP acceptance/response before replying!
         worker.handle_agy_event(
             tid.clone(),
             AgyEvent::PromptCompleted {
@@ -4517,26 +4585,357 @@ fn wo211b_r2_p1_02_acp_delayed_steer_preserves_require_steer_and_returns_real_re
                 error: None,
             },
         );
+        let (req_id, seen_text) = prompt_seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected deferred session/prompt on ACP stdin");
+        assert_eq!(seen_text, "acp-delayed-ok");
+        assert!(
+            worker
+                .pending_remote_acp_steer_replies
+                .contains_key(&(tid.clone(), req_id)),
+            "dispatched ACP RequireSteer must remain correlated by (thread_id, request_id)"
+        );
+        thread::sleep(Duration::from_millis(40));
+        assert!(
+            !reply_handle.is_finished(),
+            "ACP RequireSteer must NOT reply ok:true merely on writer-queue enqueue"
+        );
+
+        // Mock ACP returns real JSON-RPC success response -> NOW remote gets `steered: true`.
+        s2c_cmd_tx
+            .send(Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "stopReason": "end_turn" }
+            })))
+            .unwrap();
+        pump_one_agy_event(&mut worker, &tid);
         match reply_handle.join().unwrap().unwrap().unwrap() {
             ControlResponse::PeerRpcResult(r) => {
-                assert!(r.ok, "expected ok steer reply, got: {r:?}");
+                assert!(r.ok, "expected ok steer reply after real JSON-RPC ok, got: {r:?}");
                 let body = r.result.as_ref().expect("expected ok steer payload");
                 assert_eq!(body.get("ok").and_then(|v| v.as_bool()), Some(true));
                 assert_eq!(body.get("steered").and_then(|v| v.as_bool()), Some(true));
             }
             other => panic!("unexpected deferred ACP steer response: {other:?}"),
         }
-        // Drop client writer cleanly so fake ACP reader thread observes EOF and records prompt.
+        assert!(worker.pending_remote_acp_steer_replies.is_empty());
+        let _ = s2c_cmd_tx.send(None);
         let _ = worker.agy_clients.remove(&tid);
         let _ = reader_handle.join();
-        assert_eq!(*captured_prompts.lock().unwrap(), vec!["acp-delayed-ok"]);
+        let _ = writer_handle.join();
+        assert_eq!(captured_prompts.lock().unwrap().len(), 1);
+    }
+
+    // Case 1b (R4-P1-01): Explicit sole-in-flight ACP streaming acceptance event settles
+    //         `steered: true` without waiting for full turn completion.
+    {
+        let (
+            mut worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            _captured_prompts,
+            prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        ) = setup_acp_worker(true, None, MockAcpAction::Manual);
+        let (reply_tx, reply_rx) = control_oneshot();
+        let reply_handle = thread::spawn(move || reply_rx.recv_timeout(Duration::from_secs(2)));
+        worker.handle_peer_rpc_control_call(
+            &ctx,
+            METHOD_THREAD_SEND,
+            make_steer_params(&sws_id, &tid, "acp-delayed-stream-ack"),
+            reply_tx,
+            now,
+        );
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 999,
+                session_id: "acp-native-1".into(),
+                stop_reason: "end_turn".into(),
+                message_id: None,
+                usage: None,
+                error: None,
+            },
+        );
+        let (req_id, seen_text) = prompt_seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected deferred session/prompt on ACP stdin");
+        assert_eq!(seen_text, "acp-delayed-stream-ack");
+        thread::sleep(Duration::from_millis(40));
+        assert!(
+            !reply_handle.is_finished(),
+            "must still await stream evidence or PromptCompleted"
+        );
+
+        // Server emits real ACP `agent_message_chunk` for the active session while `req_id` is
+        // the sole in-flight prompt -> settles `ok: true, steered: true` immediately!
+        s2c_cmd_tx
+            .send(Some(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-native-1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "已收到插话，立即调整。" }
+                    }
+                }
+            })))
+            .unwrap();
+        pump_one_agy_event(&mut worker, &tid);
+        match reply_handle.join().unwrap().unwrap().unwrap() {
+            ControlResponse::PeerRpcResult(r) => {
+                assert!(r.ok, "expected ok steer reply on sole stream ack, got: {r:?}");
+                let body = r.result.as_ref().expect("expected ok steer payload");
+                assert_eq!(body.get("steered").and_then(|v| v.as_bool()), Some(true));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert!(
+            !worker
+                .pending_remote_acp_steer_replies
+                .contains_key(&(tid.clone(), req_id))
+        );
+        let _ = s2c_cmd_tx.send(None);
+        let _ = worker.agy_clients.remove(&tid);
+        let _ = reader_handle.join();
+        let _ = writer_handle.join();
+    }
+
+    // Case 1c (R4-P1-01): Deferred ACP steer receives JSON-RPC error after dispatch ->
+    //         remote receives real `409 steer_failed`, NEVER false `steered: true`.
+    {
+        let (
+            mut worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            _captured_prompts,
+            prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        ) = setup_acp_worker(true, None, MockAcpAction::Manual);
+        let (reply_tx, reply_rx) = control_oneshot();
+        let reply_handle = thread::spawn(move || reply_rx.recv_timeout(Duration::from_secs(2)));
+        worker.handle_peer_rpc_control_call(
+            &ctx,
+            METHOD_THREAD_SEND,
+            make_steer_params(&sws_id, &tid, "acp-delayed-rpc-err"),
+            reply_tx,
+            now,
+        );
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 999,
+                session_id: "acp-native-1".into(),
+                stop_reason: "end_turn".into(),
+                message_id: None,
+                usage: None,
+                error: None,
+            },
+        );
+        let (req_id, _) = prompt_seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected deferred session/prompt");
+        thread::sleep(Duration::from_millis(40));
+        assert!(!reply_handle.is_finished());
+
+        s2c_cmd_tx
+            .send(Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32001, "message": "acp session rejected steer prompt" }
+            })))
+            .unwrap();
+        pump_one_agy_event(&mut worker, &tid);
+        match reply_handle.join().unwrap().unwrap().unwrap() {
+            ControlResponse::PeerRpcResult(r) => {
+                assert!(!r.ok, "JSON-RPC error must fail steer, got: {r:?}");
+                assert_eq!(r.status_code, 409);
+                assert_eq!(r.error_code.as_deref(), Some("steer_failed"));
+                assert!(
+                    r.error_message
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("acp session rejected steer prompt"),
+                    "unexpected error message: {:?}",
+                    r.error_message
+                );
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert!(worker.pending_remote_acp_steer_replies.is_empty());
+        let _ = s2c_cmd_tx.send(None);
+        let _ = worker.agy_clients.remove(&tid);
+        let _ = reader_handle.join();
+        let _ = writer_handle.join();
+    }
+
+    // Case 1d (R4-P1-01): ACP transport disconnects immediately after `session/prompt` dispatch ->
+    //         remote receives real `409 steer_failed` via `TransportClosed` teardown + Drop!
+    {
+        let (
+            mut worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            _captured_prompts,
+            prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        ) = setup_acp_worker(true, None, MockAcpAction::DisconnectOnPrompt);
+        let (reply_tx, reply_rx) = control_oneshot();
+        let reply_handle = thread::spawn(move || reply_rx.recv_timeout(Duration::from_secs(2)));
+        worker.handle_peer_rpc_control_call(
+            &ctx,
+            METHOD_THREAD_SEND,
+            make_steer_params(&sws_id, &tid, "acp-delayed-disconnect-after-dispatch"),
+            reply_tx,
+            now,
+        );
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 999,
+                session_id: "acp-native-1".into(),
+                stop_reason: "end_turn".into(),
+                message_id: None,
+                usage: None,
+                error: None,
+            },
+        );
+        let (req_id, _) = prompt_seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected deferred session/prompt before disconnect");
+        assert!(
+            worker
+                .pending_remote_acp_steer_replies
+                .contains_key(&(tid.clone(), req_id))
+        );
+        // Pump the resulting `TransportClosed` emitted by `AgyClient` reader on EOF.
+        pump_one_agy_event(&mut worker, &tid);
+        match reply_handle.join().unwrap().unwrap().unwrap() {
+            ControlResponse::PeerRpcResult(r) => {
+                assert!(!r.ok, "post-dispatch ACP disconnect must fail steer, got: {r:?}");
+                assert_eq!(r.status_code, 409);
+                assert_eq!(r.error_code.as_deref(), Some("steer_failed"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert!(worker.pending_remote_acp_steer_replies.is_empty());
+        drop(s2c_cmd_tx);
+        let _ = reader_handle.join();
+        let _ = writer_handle.join();
+    }
+
+    // Case 1e (R4-P1-01): Direct ACP `RequireSteer` (no deferred frame) while owner 999 is still
+    //         in flight MUST NOT falsely confirm on owner's concurrent stream chunks, and MUST
+    //         deliver real `409 steer_failed` when ACP returns JSON-RPC error for its `request_id`.
+    {
+        let (
+            mut worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            _captured_prompts,
+            prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        ) = setup_acp_worker(false, None, MockAcpAction::Manual);
+        let (reply_tx, reply_rx) = control_oneshot();
+        let reply_handle = thread::spawn(move || reply_rx.recv_timeout(Duration::from_secs(2)));
+        worker.handle_peer_rpc_control_call(
+            &ctx,
+            METHOD_THREAD_SEND,
+            make_steer_params(&sws_id, &tid, "acp-direct-concurrent-err"),
+            reply_tx,
+            now,
+        );
+        let (req_id, seen_text) = prompt_seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected direct session/prompt on ACP stdin");
+        assert_eq!(seen_text, "acp-direct-concurrent-err");
+        assert_eq!(worker.active_agy_turns[&tid].in_flight_prompt_ids.len(), 2);
+
+        // Concurrent stream chunk from owner 999 arrives while both {999, req_id} are in flight ->
+        // MUST NOT falsely confirm `req_id` as steered:true!
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::SessionUpdate {
+                session_id: "acp-native-1".into(),
+                update: AgySessionUpdate::AgentText {
+                    text: "owner-999 still streaming".into(),
+                    message_id: Some("msg-999".into()),
+                },
+            },
+        );
+        thread::sleep(Duration::from_millis(40));
+        assert!(
+            !reply_handle.is_finished(),
+            "concurrent owner stream chunk MUST NOT falsely confirm pending RequireSteer"
+        );
+
+        // ACP now rejects `req_id` with JSON-RPC error -> remote gets real `409 steer_failed`,
+        // while owner 999 stays active!
+        s2c_cmd_tx
+            .send(Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32600, "message": "concurrent prompt rejected" }
+            })))
+            .unwrap();
+        pump_one_agy_event(&mut worker, &tid);
+        match reply_handle.join().unwrap().unwrap().unwrap() {
+            ControlResponse::PeerRpcResult(r) => {
+                assert!(!r.ok, "rejected direct steer must fail, got: {r:?}");
+                assert_eq!(r.status_code, 409);
+                assert_eq!(r.error_code.as_deref(), Some("steer_failed"));
+                assert!(
+                    r.error_message
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("concurrent prompt rejected")
+                );
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert_eq!(
+            worker.active_agy_turns[&tid].in_flight_prompt_ids,
+            HashSet::from([999])
+        );
+        let _ = s2c_cmd_tx.send(None);
+        let _ = worker.agy_clients.remove(&tid);
+        let _ = reader_handle.join();
+        let _ = writer_handle.join();
     }
 
     // Case 2: ACP client disappears before owner settles -> MUST keep RequireSteer (NEVER degrade
     //         to Auto / call `agy_factory` to start a new turn!) and reply `409 steer_failed`.
     {
-        let (mut worker, tid, sws_id, ctx, now, _captured_prompts, reader_handle) =
-            setup_delayed_acp_worker();
+        let (
+            mut worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            _captured_prompts,
+            _prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        ) = setup_acp_worker(true, None, MockAcpAction::Manual);
         let (reply_tx, reply_rx) = control_oneshot();
         let reply_handle = thread::spawn(move || reply_rx.recv_timeout(Duration::from_secs(2)));
         worker.handle_peer_rpc_control_call(
@@ -4546,7 +4945,7 @@ fn wo211b_r2_p1_02_acp_delayed_steer_preserves_require_steer_and_returns_real_re
             reply_tx,
             now,
         );
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(40));
         assert!(!reply_handle.is_finished());
         let _ = worker.agy_clients.remove(&tid);
         worker.handle_agy_event(
@@ -4569,14 +4968,26 @@ fn wo211b_r2_p1_02_acp_delayed_steer_preserves_require_steer_and_returns_real_re
             other => panic!("unexpected response: {other:?}"),
         }
         assert!(!worker.active_agy_turns.contains_key(&tid));
+        let _ = s2c_cmd_tx.send(None);
         let _ = reader_handle.join();
+        let _ = writer_handle.join();
     }
 
     // Case 3: Owner prompt finishes as `cancelled` -> deferred RequireSteer MUST NOT dispatch
     //         a new prompt on the ACP client and MUST reply `409 steer_failed`.
     {
-        let (mut worker, tid, sws_id, ctx, now, captured_prompts, reader_handle) =
-            setup_delayed_acp_worker();
+        let (
+            mut worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            captured_prompts,
+            _prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        ) = setup_acp_worker(true, None, MockAcpAction::Manual);
         let (reply_tx, reply_rx) = control_oneshot();
         let reply_handle = thread::spawn(move || reply_rx.recv_timeout(Duration::from_secs(2)));
         worker.handle_peer_rpc_control_call(
@@ -4586,7 +4997,7 @@ fn wo211b_r2_p1_02_acp_delayed_steer_preserves_require_steer_and_returns_real_re
             reply_tx,
             now,
         );
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(40));
         assert!(!reply_handle.is_finished());
         worker.handle_agy_event(
             tid.clone(),
@@ -4608,8 +5019,10 @@ fn wo211b_r2_p1_02_acp_delayed_steer_preserves_require_steer_and_returns_real_re
             other => panic!("unexpected response: {other:?}"),
         }
         assert!(!worker.active_agy_turns.contains_key(&tid));
+        let _ = s2c_cmd_tx.send(None);
         let _ = worker.agy_clients.remove(&tid);
         let _ = reader_handle.join();
+        let _ = writer_handle.join();
         assert!(
             captured_prompts.lock().unwrap().is_empty(),
             "deferred RequireSteer must NOT dispatch after owner turn was cancelled"
@@ -4619,8 +5032,18 @@ fn wo211b_r2_p1_02_acp_delayed_steer_preserves_require_steer_and_returns_real_re
     // Case 4: ACP client disconnects while deferred RequireSteer is queued -> Drop fail-closed
     //         replies `409 steer_failed` immediately.
     {
-        let (mut worker, tid, sws_id, ctx, now, _captured_prompts, reader_handle) =
-            setup_delayed_acp_worker();
+        let (
+            mut worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            _captured_prompts,
+            _prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        ) = setup_acp_worker(true, None, MockAcpAction::Manual);
         let (reply_tx, reply_rx) = control_oneshot();
         let reply_handle = thread::spawn(move || reply_rx.recv_timeout(Duration::from_secs(2)));
         worker.handle_peer_rpc_control_call(
@@ -4630,7 +5053,7 @@ fn wo211b_r2_p1_02_acp_delayed_steer_preserves_require_steer_and_returns_real_re
             reply_tx,
             now,
         );
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(40));
         assert!(!reply_handle.is_finished());
         worker.handle_agy_disconnect(
             tid.clone(),
@@ -4646,8 +5069,371 @@ fn wo211b_r2_p1_02_acp_delayed_steer_preserves_require_steer_and_returns_real_re
             }
             other => panic!("unexpected response: {other:?}"),
         }
+        let _ = s2c_cmd_tx.send(None);
         let _ = reader_handle.join();
+        let _ = writer_handle.join();
     }
+
+    // Case 5 (R4-P1-02): Concurrent in-flight requests A (888) and B (999, owner of delayed
+    //         RequireSteer C): when B fails OR cancels while A is still in flight, C MUST
+    //         immediately receive `409 steer_failed` and MUST NOT be dispatched!
+    for (case_label, abort_err, stop_reason) in [
+        (
+            "owner-B-error-while-A-in-flight",
+            Some(HarnessError::new("owner B failed mid-turn")),
+            "error",
+        ),
+        ("owner-B-cancelled-while-A-in-flight", None, "cancelled"),
+    ] {
+        let (
+            mut worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            captured_prompts,
+            _prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        ) = setup_acp_worker(true, Some(888), MockAcpAction::Manual);
+        assert_eq!(
+            worker.active_agy_turns[&tid].in_flight_prompt_ids,
+            HashSet::from([888, 999])
+        );
+        let (reply_tx, reply_rx) = control_oneshot();
+        let reply_handle = thread::spawn(move || reply_rx.recv_timeout(Duration::from_secs(2)));
+        worker.handle_peer_rpc_control_call(
+            &ctx,
+            METHOD_THREAD_SEND,
+            make_steer_params(&sws_id, &tid, case_label),
+            reply_tx,
+            now,
+        );
+        thread::sleep(Duration::from_millis(40));
+        assert!(!reply_handle.is_finished());
+        // Owner B (999) aborts while A (888) remains in flight.
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 999,
+                session_id: "acp-native-1".into(),
+                stop_reason: stop_reason.into(),
+                message_id: None,
+                usage: None,
+                error: abort_err,
+            },
+        );
+        match reply_handle.join().unwrap().unwrap().unwrap() {
+            ControlResponse::PeerRpcResult(r) => {
+                assert!(
+                    !r.ok,
+                    "{case_label}: owner abort with A still in flight must fail C, got: {r:?}"
+                );
+                assert_eq!(r.status_code, 409);
+                assert_eq!(r.error_code.as_deref(), Some("steer_failed"));
+            }
+            other => panic!("{case_label}: unexpected response: {other:?}"),
+        }
+        // Request A (888) must remain in flight untouched, and C must NEVER have been dispatched.
+        assert_eq!(
+            worker.active_agy_turns[&tid].in_flight_prompt_ids,
+            HashSet::from([888]),
+            "{case_label}: concurrent request A must remain active"
+        );
+        assert!(worker.pending_remote_acp_steer_replies.is_empty());
+        let _ = s2c_cmd_tx.send(None);
+        let _ = worker.agy_clients.remove(&tid);
+        let _ = reader_handle.join();
+        let _ = writer_handle.join();
+        assert!(
+            captured_prompts.lock().unwrap().is_empty(),
+            "{case_label}: C must NEVER be dispatched when owner B aborted"
+        );
+    }
+
+    // Case 6 (R4-P1-03a): Remote receiver drops before owner 999 finishes (simulating 15s client
+    //         Peer RPC timeout & draft recovery) -> when owner 999 finishes normally, host MUST
+    //         skip dispatching the delayed RequireSteer (`prompt_calls == 0`)!
+    {
+        let (
+            mut worker,
+            tid,
+            sws_id,
+            ctx,
+            now,
+            captured_prompts,
+            _prompt_seen_rx,
+            s2c_cmd_tx,
+            reader_handle,
+            writer_handle,
+        ) = setup_acp_worker(true, None, MockAcpAction::Manual);
+        let (reply_tx, reply_rx) = control_oneshot();
+        worker.handle_peer_rpc_control_call(
+            &ctx,
+            METHOD_THREAD_SEND,
+            make_steer_params(&sws_id, &tid, "acp-delayed-caller-timed-out"),
+            reply_tx,
+            now,
+        );
+        {
+            let turn = &worker.active_agy_turns[&tid];
+            let (_, waiting) = turn.deferred_steers.as_ref().unwrap();
+            assert_eq!(waiting.len(), 1);
+            assert!(
+                !waiting[0]
+                    .pending_remote_reply
+                    .as_ref()
+                    .unwrap()
+                    .is_caller_gone()
+            );
+        }
+        // Simulate remote Peer RPC timing out at 15s and dropping the receiver.
+        drop(reply_rx);
+        assert!(
+            worker.active_agy_turns[&tid]
+                .deferred_steers
+                .as_ref()
+                .unwrap()
+                .1[0]
+                .pending_remote_reply
+                .as_ref()
+                .unwrap()
+                .is_caller_gone()
+        );
+        // Owner 999 finishes normally -> host MUST drop delayed steer without sending session/prompt!
+        worker.handle_agy_event(
+            tid.clone(),
+            AgyEvent::PromptCompleted {
+                request_id: 999,
+                session_id: "acp-native-1".into(),
+                stop_reason: "end_turn".into(),
+                message_id: None,
+                usage: None,
+                error: None,
+            },
+        );
+        assert!(!worker.active_agy_turns.contains_key(&tid));
+        assert!(worker.pending_remote_acp_steer_replies.is_empty());
+        let _ = s2c_cmd_tx.send(None);
+        let _ = worker.agy_clients.remove(&tid);
+        let _ = reader_handle.join();
+        let _ = writer_handle.join();
+        assert_eq!(
+            captured_prompts.lock().unwrap().len(),
+            0,
+            "timed-out deferred ACP RequireSteer must be dropped with prompt_calls == 0"
+        );
+    }
+}
+
+#[test]
+fn wo211b_r4_p1_03_codex_require_steer_times_out_before_peer_rpc_deadline() {
+    let dir = wo211b_temp_dir("r4-p1-03-codex-steer-timeout");
+    let captured_ops = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cap_clone = Arc::clone(&captured_ops);
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let release_rx_factory = Arc::clone(&release_rx);
+
+    let codex_factory: CodexClientFactory = Arc::new(move || {
+        let cap = Arc::clone(&cap_clone);
+        let rel_rx = release_rx_factory.lock().unwrap().take();
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let writer = Arc::new(Mutex::new(s2c_write));
+
+        let send_json = |w: &Arc<Mutex<std::io::PipeWriter>>, val: serde_json::Value| {
+            let s = serde_json::to_string(&val).unwrap();
+            let mut guard = w.lock().unwrap();
+            let _ = guard.write_all(s.as_bytes());
+            let _ = guard.write_all(b"\n");
+            let _ = guard.flush();
+        };
+
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            let mut rel_rx = rel_rx;
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let id = msg.get("id").cloned();
+                    match method {
+                        "initialize" => {
+                            if let Some(id) = id {
+                                send_json(&writer, json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+                            }
+                        }
+                        "thread/start" | "thread/resume" => {
+                            if let Some(id) = id {
+                                send_json(
+                                    &writer,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "thread": { "id": "native-r4-p1-03" } }
+                                    }),
+                                );
+                            }
+                        }
+                        "turn/start" => {
+                            cap.lock().unwrap().push("START".into());
+                            if let Some(id) = id {
+                                send_json(
+                                    &writer,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "turn": { "id": "turn-1" } }
+                                    }),
+                                );
+                            }
+                        }
+                        "turn/steer" => {
+                            cap.lock().unwrap().push("STEER".into());
+                            // Deliberately stall beyond the 12s Codex RequireSteer timeout (and
+                            // beyond the 15s Peer RPC timeout unless released after assertion).
+                            if let Some(rx) = rel_rx.take() {
+                                let w_slow = Arc::clone(&writer);
+                                thread::spawn(move || {
+                                    let _ = rx.recv_timeout(Duration::from_secs(20));
+                                    if let Some(id) = id {
+                                        let s = serde_json::to_string(&json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "turnId": "turn-1" }
+                                        }))
+                                        .unwrap();
+                                        let mut guard = w_slow.lock().unwrap();
+                                        let _ = guard.write_all(s.as_bytes());
+                                        let _ = guard.write_all(b"\n");
+                                        let _ = guard.flush();
+                                    }
+                                });
+                            }
+                        }
+                        _ => {
+                            if let Some(id) = id {
+                                send_json(&writer, json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+                            }
+                        }
+                    }
+                }
+                line.clear();
+            }
+        });
+        Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+    });
+
+    let host = spawn_peer_node(&dir, "host-r4-p1-03", Some(codex_factory));
+    let client = spawn_peer_node(&dir, "client-r4-p1-03", None);
+    mutually_pair(&host, &client);
+    let (project_id, sws_id) =
+        open_shared_workspace(&host, &dir.join("ws-r4-p1-03"), "sws-r4-p1-03");
+    let thread_id = create_host_thread(&host, &project_id, "R4-P1-03 Codex Steer Timeout");
+    set_peer_grant(
+        &host,
+        &client.host_id,
+        0,
+        false,
+        &[&sws_id],
+        PeerCapabilities::all(),
+    );
+
+    let client_identity =
+        HostIdentity::load_or_generate(&dir.join("client-r4-p1-03").join("peer_identity")).unwrap();
+    let host_identity =
+        HostIdentity::load_or_generate(&dir.join("host-r4-p1-03").join("peer_identity")).unwrap();
+    let trust = Arc::new(LivePeerTrustStore::new());
+    trust
+        .upsert_active_peer(TrustedPeer {
+            host_id: host.host_id.clone(),
+            display_name: "host-r4-p1-03".into(),
+            cert_sha256: host_identity.cert_sha256().to_string(),
+        })
+        .unwrap();
+    let connector = crate::peer::PeerMtlsConnector::new(client_identity, trust);
+    let host_endpoint = host.listen_addr.to_string();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Start Turn 1 and wait until active.
+    let _ = rt.block_on(async {
+        let rpc = crate::peer::PeerRpcClient::connect_tcp(&connector, &host.host_id, &host_endpoint)
+            .await
+            .unwrap();
+        rpc.thread_send(&RemoteThreadSendParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: thread_id.clone(),
+            message: "turn 1".into(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+            steer: false,
+        })
+        .await
+        .unwrap()
+    });
+    recv_matching(&host.handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ThreadStateUpdated {
+            thread_id: tid,
+            state: ThreadRunState::Running { .. },
+            ..
+        } if tid == thread_id => Some(()),
+        _ => None,
+    });
+
+    // Send remote RequireSteer while mock Codex stalls `turn/steer` > 12s ->
+    // MUST explicitly return `409 steer_failed` strictly BEFORE the 15s Peer RPC timeout!
+    let started = Instant::now();
+    let steer_err = rt.block_on(async {
+        let rpc = crate::peer::PeerRpcClient::connect_tcp(&connector, &host.host_id, &host_endpoint)
+            .await
+            .unwrap();
+        rpc.thread_send(&RemoteThreadSendParams {
+            shared_workspace_id: Some(sws_id.clone()),
+            thread_id: thread_id.clone(),
+            message: "slow-codex-steer".into(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            image_attachments: Vec::new(),
+            file_attachments: Vec::new(),
+            steer: true,
+        })
+        .await
+        .unwrap_err()
+    });
+    let elapsed = started.elapsed();
+    let _ = release_tx.send(());
+
+    assert_eq!(
+        steer_err.status_code, 409,
+        "slow Codex RequireSteer must settle with 409 steer_failed before 15s Peer RPC timeout, got: {steer_err:?} (elapsed={elapsed:?})"
+    );
+    assert_eq!(steer_err.code, "steer_failed");
+    assert!(
+        steer_err.message.contains("timed out"),
+        "expected timeout detail in steer_failed reason, got: {}",
+        steer_err.message
+    );
+    assert!(
+        elapsed >= Duration::from_secs(11) && elapsed < crate::peer::DEFAULT_RPC_CALL_TIMEOUT,
+        "Codex RequireSteer timeout should trigger around 12s and strictly before 15s Peer RPC timeout, got {elapsed:?}"
+    );
+    assert_eq!(
+        *captured_ops.lock().unwrap(),
+        vec!["START".to_string(), "STEER".to_string()],
+        "timed-out RequireSteer must NEVER fall back to launching a second turn/start"
+    );
+
+    client.handle.shutdown();
+    host.handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

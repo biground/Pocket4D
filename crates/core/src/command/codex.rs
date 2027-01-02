@@ -592,14 +592,33 @@ impl CoreWorker {
             let thread_owned = thread.clone();
             let content_owned = content.to_string();
             let pending_remote_reply = if steer_policy == PromptSteerPolicy::RequireSteer {
-                pending_steer_reply.take()
+                let taken = pending_steer_reply.take();
+                if let Some(reply) = taken {
+                    if reply.is_caller_gone() {
+                        reply.disarm();
+                        return (false, None);
+                    }
+                    Some(reply)
+                } else {
+                    None
+                }
             } else {
                 None
+            };
+            let steer_timeout = if steer_policy == PromptSteerPolicy::RequireSteer {
+                REMOTE_REQUIRE_STEER_TIMEOUT
+            } else {
+                crate::harness::codex::DEFAULT_RPC_TIMEOUT
             };
             let handle = thread::Builder::new()
                 .name("codex-turn-steer".to_string())
                 .spawn(move || {
-                    let res = rpc.turn_steer(&native_tid, &expected_turn_id, input_items);
+                    let res = rpc.turn_steer_with_timeout(
+                        &native_tid,
+                        &expected_turn_id,
+                        input_items,
+                        steer_timeout,
+                    );
                     let _ = result_tx.send(WorkerAsyncResult::CodexTurnSteered {
                         thread: thread_owned,
                         native_tid,

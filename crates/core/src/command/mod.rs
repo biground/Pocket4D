@@ -1626,15 +1626,27 @@ pub(super) struct SubmitPromptOutcome {
     pub steer_error: Option<String>,
 }
 
+/// Maximum host-side wait budget for explicit remote `RequireSteer` RPCs, strictly below
+/// `peer::DEFAULT_RPC_CALL_TIMEOUT` (15s) so slow Codex `turn/steer` or delayed ACP steers
+/// settle cleanly with `409 steer_failed` before the remote client times out and restores its
+/// draft (`WO-211B` R4-P1-03).
+pub(super) const REMOTE_REQUIRE_STEER_TIMEOUT: Duration = Duration::from_secs(12);
+
+const _: () = assert!(
+    REMOTE_REQUIRE_STEER_TIMEOUT.as_secs() < crate::peer::DEFAULT_RPC_CALL_TIMEOUT.as_secs()
+);
+
 /// Holds an unsettled remote `METHOD_THREAD_SEND` (`req.steer == true`) control reply channel
-/// across asynchronous Codex `turn/steer` or deferred ACP steer handoffs without blocking
-/// `CoreWorker` (`WO-211B` R2-P1-02). Dropping without explicitly replying fails closed with
-/// `409 steer_failed` so remote clients recover their draft instead of hanging or losing input.
+/// across asynchronous Codex `turn/steer` or deferred/in-flight ACP steer handoffs without
+/// blocking `CoreWorker` (`WO-211B` R2-P1-02 / R4-P1-01 / R4-P1-03). Dropping without explicitly
+/// replying fails closed with `409 steer_failed` so remote clients recover their draft instead of
+/// hanging or losing input.
 pub(super) struct PendingRemoteSteerReply {
     reply_tx: Option<ControlOneshotSender<Result<ControlResponse, ControlError>>>,
     host_id: String,
     thread_id: String,
     harness_code: &'static str,
+    deadline: Instant,
 }
 
 impl PendingRemoteSteerReply {
@@ -1649,7 +1661,26 @@ impl PendingRemoteSteerReply {
             host_id,
             thread_id,
             harness_code: harness.code(),
+            deadline: Instant::now() + REMOTE_REQUIRE_STEER_TIMEOUT,
         }
+    }
+
+    pub fn is_caller_gone(&self) -> bool {
+        self.reply_tx
+            .as_ref()
+            .is_none_or(ControlOneshotSender::is_closed)
+    }
+
+    pub fn is_expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    pub(super) fn disarm(mut self) {
+        let _ = self.reply_tx.take();
+    }
+
+    pub(super) fn disarm_in_place(&mut self) {
+        let _ = self.reply_tx.take();
     }
 
     pub(super) fn reply_steered(mut self, latest_seq: Option<i64>) {
@@ -2507,6 +2538,10 @@ struct CoreWorker {
     /// cleanly recycled once idle before being reused (`P1-R12-01..03`, `P1-R13-02..04`).
     agy_pending_recycle_threads: HashMap<String, AgyPendingRecycleState>,
     active_agy_turns: HashMap<String, ActiveAgyTurn>,
+    /// Unsettled remote `METHOD_THREAD_SEND` (`steer: true`) replies for dispatched ACP
+    /// `session/prompt` requests keyed by `(local_thread_id, acp_request_id)`, settled only upon
+    /// real ACP acceptance evidence or explicit error/cancel/disconnect (`WO-211B` R4-P1-01).
+    pending_remote_acp_steer_replies: HashMap<(String, i64), PendingRemoteSteerReply>,
     // Running cards outlive a prompt. Completed tools and plan snapshots stay turn-local.
     agy_inflight_tools_by_wire_id: HashMap<String, HashMap<String, ActiveAgyToolState>>,
     agy_aborted_prompt_ids: HashMap<String, HashSet<i64>>,

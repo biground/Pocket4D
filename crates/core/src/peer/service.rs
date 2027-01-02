@@ -101,7 +101,7 @@ use crate::control::{
 use crate::model::TranscriptPage;
 use crate::store::unix_epoch_ms;
 
-const DEFAULT_RPC_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const DEFAULT_RPC_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const PAIR_ENROLLMENT_MAX_FRAME_BYTES: usize = 16 * 1024;
 const PAIR_ENROLLMENT_TIMEOUT: Duration = Duration::from_secs(15);
 const PAIR_ENROLLMENT_DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -811,6 +811,7 @@ where
     let conn_supports_context_proposals = Arc::new(AtomicBool::new(false));
     let conn_supports_pinned_outputs = Arc::new(AtomicBool::new(false));
     let next_sub_id = Arc::new(AtomicU64::new(1));
+    let (conn_closed_tx, conn_closed_rx) = tokio::sync::watch::channel(false);
 
     let loop_result: Result<(), PeerError> = loop {
         let frame = match read_rpc_frame(&mut reader).await {
@@ -889,24 +890,44 @@ where
                 let conn_supports_context_proposals_c = Arc::clone(&conn_supports_context_proposals);
                 let conn_supports_pinned_outputs_c = Arc::clone(&conn_supports_pinned_outputs);
                 let next_sub_id_c = Arc::clone(&next_sub_id);
+                let mut closed_rx = conn_closed_rx.clone();
 
                 tokio::spawn(async move {
-                    let reply = dispatch_server_request(
-                        &backend_c,
-                        &caller_c,
-                        &caller_fp_c,
-                        conn_id,
-                        &method,
-                        params,
-                        &out_tx_c,
-                        &active_subs_c,
-                        &active_index_sub_c,
-                        &conn_file_bytes_inflight_c,
-                        &conn_supports_context_proposals_c,
-                        &conn_supports_pinned_outputs_c,
-                        &next_sub_id_c,
-                    )
-                    .await;
+                    let reply = tokio::select! {
+                        biased;
+                        _ = async {
+                            while !*closed_rx.borrow() {
+                                if closed_rx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        } => return,
+                        res = tokio::time::timeout(
+                            DEFAULT_RPC_CALL_TIMEOUT,
+                            dispatch_server_request(
+                                &backend_c,
+                                &caller_c,
+                                &caller_fp_c,
+                                conn_id,
+                                &method,
+                                params,
+                                &out_tx_c,
+                                &active_subs_c,
+                                &active_index_sub_c,
+                                &conn_file_bytes_inflight_c,
+                                &conn_supports_context_proposals_c,
+                                &conn_supports_pinned_outputs_c,
+                                &next_sub_id_c,
+                            ),
+                        ) => match res {
+                            Ok(reply) => reply,
+                            Err(_) => PeerRpcControlReply::err(
+                                504,
+                                "rpc_timeout",
+                                format!("peer RPC '{method}' timed out"),
+                            ),
+                        },
+                    };
                     let frame = PeerRpcFrame::Response {
                         id,
                         ok: reply.ok,
@@ -924,7 +945,9 @@ where
         }
     };
 
-    // Connection teardown: immediately abort and release every active view & index subscription.
+    // Connection teardown: cancel in-flight RPC tasks so dropped clients immediately close their
+    // control oneshot receivers, then abort and release every active view & index subscription.
+    let _ = conn_closed_tx.send(true);
     if let Some((_, index_task)) = active_index_sub
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

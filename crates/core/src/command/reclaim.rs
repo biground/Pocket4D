@@ -1070,6 +1070,7 @@ impl CoreWorker {
                 self.agy_last_activity_at.remove(local_tid);
                 self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
                 self.agy_aborted_prompt_ids.remove(local_tid);
+                self.clear_pending_remote_acp_steer_replies(local_tid);
                 self.agy_background_trackers.remove(local_tid);
                 // A foreground turn may have ended under Unknown. This is our
                 // last chance to settle its running cards after confirmed Idle.

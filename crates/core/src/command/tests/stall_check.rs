@@ -1868,6 +1868,7 @@ fn worker_with_subdelegation() -> (CoreWorker, String, String, String) {
         agy_pending_mode_restore: HashMap::new(),
         agy_pending_recycle_threads: HashMap::new(),
         active_agy_turns: HashMap::new(),
+        pending_remote_acp_steer_replies: HashMap::new(),
         agy_inflight_tools_by_wire_id: HashMap::new(),
         agy_aborted_prompt_ids: HashMap::new(),
         pending_agy_interactions: HashMap::new(),

@@ -804,6 +804,7 @@ impl CoreWorker {
         self.agy_pending_mode_restore.clear();
         self.agy_pending_recycle_threads.clear();
         self.active_agy_turns.clear();
+        self.pending_remote_acp_steer_replies.clear();
         self.agy_aborted_prompt_ids.clear();
         self.pending_agy_interactions.clear();
         self.agy_background_trackers.clear();
@@ -1145,6 +1146,7 @@ impl CoreWorker {
             .revoke_for_thread(local_tid, Some(harness));
         self.agy_session_ids.remove(local_tid);
         self.agy_aborted_prompt_ids.remove(local_tid);
+        self.clear_pending_remote_acp_steer_replies(local_tid);
         self.agy_background_trackers.remove(local_tid);
         self.agy_inflight_tools_by_wire_id.remove(local_tid);
         self.agy_wake_observers.remove(local_tid);
@@ -1193,6 +1195,10 @@ impl CoreWorker {
     ) -> bool {
         let is_busy = |this: &Self| {
             this.active_agy_turns.contains_key(local_tid)
+                || this
+                    .pending_remote_acp_steer_replies
+                    .keys()
+                    .any(|(tid, _)| tid == local_tid)
                 || this
                     .pending_agy_interactions
                     .values()
@@ -1295,6 +1301,7 @@ impl CoreWorker {
             .revoke_for_thread(local_tid, Some(harness));
         self.agy_session_ids.remove(local_tid);
         self.agy_aborted_prompt_ids.remove(local_tid);
+        self.clear_pending_remote_acp_steer_replies(local_tid);
         self.agy_background_trackers.remove(local_tid);
         self.agy_inflight_tools_by_wire_id.remove(local_tid);
         self.agy_wake_observers.remove(local_tid);
@@ -3335,7 +3342,15 @@ impl CoreWorker {
                 .and_then(ActiveAgyTurn::deferred_steer_queue)
             {
                 let pending_remote_reply = if steer_policy == PromptSteerPolicy::RequireSteer {
-                    pending_steer_reply.take()
+                    if let Some(reply) = pending_steer_reply.take() {
+                        if reply.is_caller_gone() {
+                            reply.disarm();
+                            return (false, None);
+                        }
+                        Some(reply)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -3417,6 +3432,16 @@ impl CoreWorker {
                     return (false, Some(err_msg));
                 }
             };
+            if steer_policy == PromptSteerPolicy::RequireSteer
+                && pending_steer_reply
+                    .as_ref()
+                    .is_some_and(PendingRemoteSteerReply::is_caller_gone)
+            {
+                if let Some(reply) = pending_steer_reply.take() {
+                    reply.disarm();
+                }
+                return (false, None);
+            }
             let steer_result = match client.session_prompt_with_images_async(
                 &sid,
                 &effective_content,
@@ -3430,6 +3455,16 @@ impl CoreWorker {
                         turn.last_persisted_text_item_id = None;
                         if Self::is_compact_slash_prompt(content) {
                             turn.prompt_is_compact = true;
+                        }
+                    }
+                    if steer_policy == PromptSteerPolicy::RequireSteer
+                        && let Some(reply) = pending_steer_reply.take()
+                    {
+                        if reply.is_caller_gone() {
+                            reply.disarm();
+                        } else {
+                            self.pending_remote_acp_steer_replies
+                                .insert((thread.id.clone(), req_id), reply);
                         }
                     }
                     if let Some(rec) = self.context_runtime.in_flight_receipts.get_mut(&thread.id) {
@@ -4167,6 +4202,7 @@ impl CoreWorker {
         self.flush_agy_thought_block(&local_tid, now);
         self.flush_agy_text_block(&local_tid, now);
         let turn_opt = self.active_agy_turns.remove(&local_tid);
+        self.clear_pending_remote_acp_steer_replies(&local_tid);
         self.clear_child_turn_activity(&local_tid);
         let had_active_agy_turn = turn_opt.is_some();
         self.handle_in_flight_watch_wake_on_disconnect(&local_tid, "agy", &reason, now);
@@ -4653,6 +4689,133 @@ impl CoreWorker {
         });
     }
 
+    /// Removes all unsettled remote ACP `RequireSteer` replies for `local_tid`; dropping each
+    /// handle fails closed with `409 steer_failed` (`WO-211B` R4-P1-01).
+    pub(super) fn clear_pending_remote_acp_steer_replies(&mut self, local_tid: &str) {
+        self.pending_remote_acp_steer_replies
+            .retain(|(tid, _), _| tid != local_tid);
+    }
+
+    /// Prunes caller-gone or deadline-expired undispatched deferred ACP `RequireSteer` prompts and
+    /// caller-gone in-flight remote ACP steer replies (`WO-211B` R4-P1-03).
+    pub(super) fn prune_expired_remote_acp_steer_replies(&mut self) {
+        self.pending_remote_acp_steer_replies.retain(|_, reply| {
+            if reply.is_caller_gone() {
+                reply.disarm_in_place();
+                return false;
+            }
+            true
+        });
+        for turn in self.active_agy_turns.values_mut() {
+            let mut empty_deferred = false;
+            if let Some((_, prompts)) = turn.deferred_steers.as_mut() {
+                let mut idx = 0;
+                while idx < prompts.len() {
+                    let drop_kind = if prompts[idx].steer_policy == PromptSteerPolicy::RequireSteer
+                    {
+                        match prompts[idx].pending_remote_reply.as_ref() {
+                            Some(reply) if reply.is_caller_gone() => Some(false),
+                            Some(reply) if reply.is_expired() => Some(true),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(send_timeout_err) = drop_kind {
+                        let mut removed = prompts.remove(idx);
+                        if let Some(reply) = removed.pending_remote_reply.take() {
+                            if send_timeout_err {
+                                reply.reply_steer_failed("ACP 延迟插话等待超时，未派发");
+                            } else {
+                                reply.disarm();
+                            }
+                        }
+                    } else {
+                        idx += 1;
+                    }
+                }
+                empty_deferred = prompts.is_empty();
+            }
+            if empty_deferred {
+                turn.deferred_steers = None;
+            }
+        }
+    }
+
+    /// Confirms an unsettled remote ACP `RequireSteer` reply upon unambiguous server-side stream
+    /// acceptance evidence strictly when that steer `request_id` is the sole in-flight ACP prompt
+    /// on the matching active session (`WO-211B` R4-P1-01).
+    fn confirm_pending_remote_acp_steer_on_sole_stream_evidence(
+        &mut self,
+        local_tid: &str,
+        session_id: &str,
+    ) {
+        if !session_id.trim().is_empty()
+            && self
+                .agy_session_ids
+                .get(local_tid)
+                .is_some_and(|sid| sid != session_id)
+        {
+            return;
+        }
+        let sole_req_id = match self.active_agy_turns.get(local_tid) {
+            Some(turn)
+                if turn.in_flight_prompt_ids.len() == 1 && turn.unfinished_frames.is_empty() =>
+            {
+                *turn.in_flight_prompt_ids.iter().next().unwrap()
+            }
+            _ => return,
+        };
+        if let Some(reply) = self
+            .pending_remote_acp_steer_replies
+            .remove(&(local_tid.to_string(), sole_req_id))
+        {
+            if reply.is_caller_gone() {
+                reply.disarm();
+            } else {
+                let latest_seq = self
+                    .db
+                    .load_transcript_tail(local_tid, 1)
+                    .ok()
+                    .and_then(|p| p.latest_seq);
+                reply.reply_steered(latest_seq);
+            }
+        }
+    }
+
+    /// Settles an unsettled remote ACP `RequireSteer` reply keyed by `(local_tid, request_id)`
+    /// when ACP delivers the real JSON-RPC `PromptCompleted` response (`WO-211B` R4-P1-01).
+    fn settle_pending_remote_acp_steer_on_prompt_completed(
+        &mut self,
+        local_tid: &str,
+        request_id: i64,
+        stop_reason: &str,
+        error: Option<&HarnessError>,
+    ) {
+        let Some(reply) = self
+            .pending_remote_acp_steer_replies
+            .remove(&(local_tid.to_string(), request_id))
+        else {
+            return;
+        };
+        if reply.is_caller_gone() {
+            reply.disarm();
+            return;
+        }
+        if let Some(err) = error {
+            reply.reply_steer_failed(clean_diagnostic(&err.message));
+        } else if stop_reason == "cancelled" {
+            reply.reply_steer_failed("ACP 插话请求已取消，未生效");
+        } else {
+            let latest_seq = self
+                .db
+                .load_transcript_tail(local_tid, 1)
+                .ok()
+                .and_then(|p| p.latest_seq);
+            reply.reply_steered(latest_seq);
+        }
+    }
+
     // Only a matching completion can retire an unfinished frame. A completion
     // for another request can instead identify one of its buffered replies.
     fn settle_agy_frames(
@@ -4666,7 +4829,6 @@ impl CoreWorker {
         let Some(turn) = self.active_agy_turns.get_mut(local_tid) else {
             return false;
         };
-        let other_prompts_in_flight = !turn.in_flight_prompt_ids.is_empty();
         let deferred = turn
             .deferred_steers
             .take_if(|(owner, _)| *owner == request_id);
@@ -4698,17 +4860,34 @@ impl CoreWorker {
             // Keep the active turn across the handoff. The normal steer path
             // registers the new IDs before the caller checks for terminal state.
             // Preserve the original `PromptSteerPolicy` and remote RPC reply handle
-            // (`WO-211B` R2-P1-02) so `RequireSteer` never degrades to `Auto` or
-            // launches a fresh turn when the active turn fails/cancels/disconnects.
+            // (`WO-211B` R2-P1-02 / R4-P1-01..03) so `RequireSteer` never degrades to
+            // `Auto`, aborts immediately whenever its owner fails/cancels even if other
+            // requests remain in flight, skips dispatch if the remote caller already timed
+            // out, and awaits real ACP acceptance/error before replying.
             for mut prompt in prompts {
                 if prompt.steer_policy == PromptSteerPolicy::RequireSteer
-                    && !other_prompts_in_flight
                     && let Some(reason) = owner_abort_reason
                 {
                     if let Some(reply) = prompt.pending_remote_reply.take() {
                         reply.reply_steer_failed(reason);
                     }
                     continue;
+                }
+                if prompt.steer_policy == PromptSteerPolicy::RequireSteer
+                    && let Some(ref reply) = prompt.pending_remote_reply
+                {
+                    if reply.is_caller_gone() {
+                        if let Some(reply) = prompt.pending_remote_reply.take() {
+                            reply.disarm();
+                        }
+                        continue;
+                    }
+                    if reply.is_expired() {
+                        if let Some(reply) = prompt.pending_remote_reply.take() {
+                            reply.reply_steer_failed("ACP 延迟插话等待超时，未派发");
+                        }
+                        continue;
+                    }
                 }
                 let (steered, steer_err) = self.dispatch_agy_prompt_with_policy(
                     &prompt.thread,
@@ -4723,12 +4902,9 @@ impl CoreWorker {
                 );
                 if let Some(reply) = prompt.pending_remote_reply.take() {
                     if steered {
-                        let latest_seq = self
-                            .db
-                            .load_transcript_tail(&prompt.thread.id, 1)
-                            .ok()
-                            .and_then(|p| p.latest_seq);
-                        reply.reply_steered(latest_seq);
+                        reply.reply_steer_failed(
+                            "ACP 延迟插话未能关联真实请求 ID，未确认生效",
+                        );
                     } else {
                         reply.reply_steer_failed(
                             steer_err.unwrap_or_else(|| {
@@ -4816,6 +4992,10 @@ impl CoreWorker {
                         &local_tid,
                         &session_id,
                         now,
+                    );
+                    self.confirm_pending_remote_acp_steer_on_sole_stream_evidence(
+                        &local_tid,
+                        &session_id,
                     );
                     let fallback_id = if self
                         .active_agy_turns
@@ -4926,6 +5106,10 @@ impl CoreWorker {
                         &session_id,
                         now,
                     );
+                    self.confirm_pending_remote_acp_steer_on_sole_stream_evidence(
+                        &local_tid,
+                        &session_id,
+                    );
                     let turn = self
                         .active_agy_turns
                         .get_mut(&local_tid)
@@ -4975,6 +5159,10 @@ impl CoreWorker {
                             &local_tid,
                             &session_id,
                             now,
+                        );
+                        self.confirm_pending_remote_acp_steer_on_sole_stream_evidence(
+                            &local_tid,
+                            &session_id,
                         );
                         if (starts_tool || incoming.tool_status().is_running())
                             && let Some(turn) = self.active_agy_turns.get_mut(&local_tid)
@@ -5625,6 +5813,10 @@ impl CoreWorker {
                     }
                     return;
                 }
+                self.confirm_pending_remote_acp_steer_on_sole_stream_evidence(
+                    &local_tid,
+                    &req.session_id,
+                );
                 let thread_cwd = self
                     .db
                     .get_thread_working_dir(&local_tid)
@@ -5776,6 +5968,10 @@ impl CoreWorker {
                     }
                     return;
                 }
+                self.confirm_pending_remote_acp_steer_on_sole_stream_evidence(
+                    &local_tid,
+                    &req.session_id,
+                );
                 self.flush_agy_thought_block(&local_tid, now);
                 self.flush_agy_text_block(&local_tid, now);
                 if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
@@ -5874,6 +6070,12 @@ impl CoreWorker {
                     if aborted.is_empty() {
                         self.agy_aborted_prompt_ids.remove(&local_tid);
                     }
+                    if let Some(reply) = self
+                        .pending_remote_acp_steer_replies
+                        .remove(&(local_tid.clone(), request_id))
+                    {
+                        reply.reply_steer_failed("ACP 活跃回合已取消，插话未生效");
+                    }
                     let settled_initial = self.settle_agy_in_flight_receipt_on_prompt_error(
                         &local_tid,
                         live_instance_id.as_deref(),
@@ -5897,6 +6099,12 @@ impl CoreWorker {
                 {
                     return;
                 }
+                self.settle_pending_remote_acp_steer_on_prompt_completed(
+                    &local_tid,
+                    request_id,
+                    &stop_reason,
+                    error.as_ref(),
+                );
                 // WO-160 (P1-02, R2-P1-02, R3-P1-01): Settle the staged Agy receipt strictly on
                 // real ACP response for the owning `(client_instance_id, initial_request_id)`
                 // BEFORE intermediate steer early returns; distinguish explicit cancel from
@@ -6091,6 +6299,7 @@ impl CoreWorker {
                 self.flush_agy_thought_block(&local_tid, now);
                 self.flush_agy_text_block(&local_tid, now);
                 let mut finished_turn = self.active_agy_turns.remove(&local_tid);
+                self.clear_pending_remote_acp_steer_replies(&local_tid);
                 self.advance_agy_wake_baseline(&local_tid);
                 self.clear_child_turn_activity(&local_tid);
                 if let (Some(msg_id), Some(item_id)) = (
@@ -6935,6 +7144,7 @@ impl CoreWorker {
         self.flush_agy_thought_block(local_tid, now);
         self.flush_agy_text_block(local_tid, now);
         let active_turn = self.active_agy_turns.remove(local_tid);
+        self.clear_pending_remote_acp_steer_replies(local_tid);
         self.clear_child_turn_activity(local_tid);
         if let Some(ref stopped) = active_turn {
             let aborted = self
@@ -7032,6 +7242,7 @@ impl CoreWorker {
         }
         let native_sid = self.agy_session_ids.remove(local_tid);
         self.active_agy_turns.remove(local_tid);
+        self.clear_pending_remote_acp_steer_replies(local_tid);
         self.agy_aborted_prompt_ids.remove(local_tid);
         self.pending_agy_interactions
             .retain(|_, p| p.local_thread_id != local_tid);

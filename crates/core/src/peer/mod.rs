@@ -161,6 +161,7 @@ pub use runtime::{
     alloc_atomic_remote_ext_seq, spawn_remote_thread_index_watch_task,
     spawn_remote_thread_stream_task,
 };
+pub(crate) use service::DEFAULT_RPC_CALL_TIMEOUT;
 pub use service::{
     PeerInviteRedeemError, PeerRpcBackend, PeerRpcClient, PeerRpcServer, PeerRpcServerMetrics,
     accept_and_serve_stream, handle_pair_enrollment_stream, redeem_peer_invite_over_stream,
