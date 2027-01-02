@@ -738,6 +738,9 @@ impl CoreWorker {
         if grant.has_capability(PeerCapabilityKind::Send) {
             features.push(FEATURE_ATTACHMENT_UPLOAD_V1.to_string());
             features.push(FEATURE_THREAD_REFERENCES_V1.to_string());
+            if grant.has_capability(PeerCapabilityKind::Steer) {
+                features.push(FEATURE_REMOTE_STEER_V1.to_string());
+            }
         }
         if grant.has_capability(PeerCapabilityKind::ReadThread) {
             features.push(FEATURE_CONTEXT_PROPOSALS_V1.to_string());

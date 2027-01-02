@@ -26,6 +26,7 @@ mod wo208_thread_attachments_rpc;
 mod wo209_pinned_outputs_rpc;
 mod wo210_remote_thread_references;
 mod wo211a_desktop_remote_p0_parity;
+mod wo211b_desktop_remote_p1_parity;
 
 fn wait_event(handle: &CoreHandle, guard: &mut EventSeqGuard) -> SequencedEvent {
     let ev = handle

@@ -1245,6 +1245,13 @@ struct ToolGroupViewState {
     current_transcript_revision: Cell<u64>,
 }
 
+/// Returns `true` when switching to a thread whose initial transcript load (`SelectThread`)
+/// is still in flight so we show a clean subtle loading state instead of the misleading
+/// standalone "加载更早历史" banner (`WO-211B` P1-5).
+pub fn is_thread_transcript_loading(thread: &ThreadSummary) -> bool {
+    !thread.transcript_loaded && thread.transcript.is_empty()
+}
+
 impl ToolGroupViewState {
     fn new(initial_thread_id: Option<String>) -> Self {
         Self {
@@ -1950,6 +1957,9 @@ impl ToolGroupViewState {
         active_thread_id: Option<&str>,
         thread: &ThreadSummary,
     ) -> bool {
+        if is_thread_transcript_loading(thread) {
+            return false;
+        }
         // Guard (`P2-3`): only sync when `thread` matches the currently displayed thread so a
         // coexisting local selection never resets an active remote thread's `ListState`.
         let cache_matches = self.cache.borrow().thread_id.as_deref() == Some(thread.id.as_str());
@@ -2630,6 +2640,7 @@ pub struct ThreadSheetProps<'a> {
     pub active_prompt_anchor_index: Option<usize>,
     pub prompt_nav: &'a prompt_rail::PromptNavigatorState,
     pub prompt_nav_search_input: &'a Entity<InputState>,
+    pub prompt_nav_preview_thumbs: &'a [Option<Arc<Image>>],
     pub find_bar_state: &'a find_bar::ThreadFindState,
     pub find_bar_input: &'a Entity<InputState>,
     /// External right-edge horizontal inset (DIP) reserved for an expanded right-side prompt
@@ -2918,14 +2929,15 @@ pub fn render_thread_sheet(
                     window,
                     props.prompt_nav,
                     props.prompt_nav_search_input,
+                    props.prompt_nav_preview_thumbs,
                     props.find_bar_state,
                     props.find_bar_input,
                     props.find_bar_right_inset_px,
-                    if active_remote.is_none() {
-                        store.pinned_outputs_for(&thread.id)
-                    } else {
-                        &[]
-                    },
+                    store.active_display_pinned_outputs(),
+                    store
+                        .active_pinned_outputs_key()
+                        .as_deref()
+                        .unwrap_or(thread.id.as_str()),
                     props.pinned_capsule_state,
                     props.shell.clone(),
                     cx,
@@ -2962,27 +2974,23 @@ pub fn render_thread_sheet(
                                     ))
                                 })
                                 .when_some(
-                                    if active_remote.is_none() {
-                                        cx.try_global::<context_proposals::ActiveThreadProposalTrayGlobal>()
-                                            .cloned()
-                                            .filter(|g| g.visible)
-                                            .and_then(|g| {
-                                                context_proposals::render_context_proposal_tray(
-                                                    theme,
-                                                    &g.inspector,
-                                                    &g.tray,
-                                                    context_proposals::ProposalEditorInputs {
-                                                        key_input: &g.key_input,
-                                                        content_textarea: &g.content_textarea,
-                                                        actions_input: &g.actions_input,
-                                                        hint_input: &g.hint_input,
-                                                    },
-                                                    cx,
-                                                )
-                                            })
-                                    } else {
-                                        None
-                                    },
+                                    cx.try_global::<context_proposals::ActiveThreadProposalTrayGlobal>()
+                                        .cloned()
+                                        .filter(|g| g.visible)
+                                        .and_then(|g| {
+                                            context_proposals::render_context_proposal_tray(
+                                                theme,
+                                                &g.inspector,
+                                                &g.tray,
+                                                context_proposals::ProposalEditorInputs {
+                                                    key_input: &g.key_input,
+                                                    content_textarea: &g.content_textarea,
+                                                    actions_input: &g.actions_input,
+                                                    hint_input: &g.hint_input,
+                                                },
+                                                cx,
+                                            )
+                                        }),
                                     |dock, tray_el| dock.child(tray_el),
                                 )
                                 .child(render_composer_card(
@@ -5012,14 +5020,17 @@ fn render_thread_transcript_body(
     window: &mut Window,
     prompt_nav: &prompt_rail::PromptNavigatorState,
     prompt_nav_search_input: &Entity<InputState>,
+    prompt_nav_preview_thumbs: &[Option<Arc<Image>>],
     find_bar_state: &find_bar::ThreadFindState,
     find_bar_input: &Entity<InputState>,
     find_bar_right_inset_px: f32,
     pinned_outputs: &[workbench_core::model::ThreadPinnedOutput],
+    pinned_capsule_thread_key: &str,
     pinned_capsule_state: &pinned_capsule::PinnedCapsuleState,
     shell_weak: WeakEntity<WorkbenchShell>,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let is_transcript_loading = is_thread_transcript_loading(thread);
     let main_width = metrics.main_width;
     let content_width = metrics.main_content_width;
     let list_shell = shell_weak.clone();
@@ -5077,6 +5088,7 @@ fn render_thread_transcript_body(
             active_anchor_index: active_prompt_anchor_index,
             nav_state: prompt_nav,
             search_input: prompt_nav_search_input,
+            preview_thumbs: prompt_nav_preview_thumbs,
             transcript_vp,
             preview_top_clearance_px,
             viewport_width,
@@ -5124,7 +5136,7 @@ fn render_thread_transcript_body(
         pinned_capsule::render_pinned_output_capsule(
             theme,
             pinned_capsule::PinnedCapsuleProps {
-                thread_id: &thread.id,
+                thread_id: pinned_capsule_thread_key,
                 pinned_outputs,
                 state: pinned_capsule_state,
                 geometry,
@@ -5298,6 +5310,7 @@ fn render_thread_transcript_body(
                         is_anchor_jump_target: bool,
                         is_pinned_output: bool,
                         is_pinned_jump_target: bool,
+                        allow_pin: bool,
                         remote_host_label: Option<String>,
                         copied_key: Option<String>,
                         anchor_annotations: Vec<DraftAnnotation>,
@@ -5464,10 +5477,11 @@ fn render_thread_transcript_body(
                                     == Some(item.id());
                             let is_anchor_jump_target = shell_ref
                                 .is_anchor_jump_highlighted(&active_thread.id, item.id());
-                            let is_pinned_output = remote_host_label.is_none()
-                                && shell_ref
-                                    .store()
-                                    .is_thread_output_pinned(&active_thread.id, item.id());
+                            let is_pinned_output = shell_ref
+                                .store()
+                                .active_display_is_output_pinned(item.id());
+                            let allow_pin = remote_host_label.is_none()
+                                || shell_ref.active_remote_supports_pinned_outputs();
                             let is_pinned_jump_target = shell_ref
                                 .is_pinned_jump_highlighted(&active_thread.id, item.id());
                             let user_edit_state = match item {
@@ -5593,6 +5607,7 @@ fn render_thread_transcript_body(
                                 is_anchor_jump_target,
                                 is_pinned_output,
                                 is_pinned_jump_target,
+                                allow_pin,
                                 remote_host_label,
                                 copied_key: shell_ref.copied_feedback_key().map(str::to_string),
                                 anchor_annotations,
@@ -6086,6 +6101,7 @@ fn render_thread_transcript_body(
                         is_anchor_jump_target,
                         is_pinned_output,
                         is_pinned_jump_target,
+                        allow_pin,
                         remote_host_label,
                         copied_key,
                         anchor_annotations,
@@ -6196,6 +6212,7 @@ fn render_thread_transcript_body(
                             is_anchor_jump_target,
                             is_pinned_output,
                             is_pinned_jump_target,
+                            allow_pin,
                             remote_host_label.as_deref(),
                             copied_key.as_deref(),
                             text_view_state,
@@ -6352,8 +6369,45 @@ fn render_thread_transcript_body(
             .min_w(px(0.))
             .w_full(),
                 )
+                // Clean subtle loading state while initial `SelectThread` transcript fetch is in flight (`WO-211B` P1-5).
+                .when(is_transcript_loading, |container| {
+                    container.child(
+                        div()
+                            .id("thread-transcript-loading-state")
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .px(px(14.))
+                                    .py(px(8.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.inset)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        svg()
+                                            .path(IconName::Hourglass.path())
+                                            .size(px(13.))
+                                            .text_color(theme.text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.ui_sm_size))
+                                            .text_color(theme.text_muted)
+                                            .child("正在加载会话记录…"),
+                                    ),
+                            ),
+                    )
+                })
                 // Top overlay pill for upward history pagination (preserves scroll anchor on prepend)
-                .when(show_load_earlier, |container| {
+                .when(show_load_earlier && !is_transcript_loading, |container| {
                     container.child(
                         div()
                             .absolute()
@@ -6845,6 +6899,7 @@ fn render_virtual_transcript_row(
     is_anchor_jump_target: bool,
     is_pinned_output: bool,
     is_pinned_jump_target: bool,
+    allow_pin: bool,
     remote_host_label: Option<&str>,
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
@@ -6910,6 +6965,7 @@ fn render_virtual_transcript_row(
                 is_anchor_jump_target,
                 is_pinned_output,
                 is_pinned_jump_target,
+                allow_pin,
                 remote_host_label,
                 copied_key,
                 text_view_state,
@@ -6946,6 +7002,7 @@ fn render_transcript_item(
     is_anchor_jump_target: bool,
     is_pinned_output: bool,
     is_pinned_jump_target: bool,
+    allow_pin: bool,
     remote_host_label: Option<&str>,
     copied_key: Option<&str>,
     text_view_state: Option<Entity<TextViewState>>,
@@ -7043,6 +7100,7 @@ fn render_transcript_item(
             is_pinned_output,
             is_pinned_jump_target,
             true,
+            allow_pin,
             copied_key,
             content_width,
             shell,
@@ -8780,6 +8838,7 @@ fn render_assistant_message(
     is_pinned: bool,
     is_pinned_jump_target: bool,
     allow_fork: bool,
+    allow_pin: bool,
     copied_key: Option<&str>,
     content_width: f32,
     shell: WeakEntity<WorkbenchShell>,
@@ -9092,7 +9151,7 @@ fn render_assistant_message(
                                         actions_shell,
                                     ))
                                 })
-                                .when(!is_streaming && remote_host_label.is_none(), |row| {
+                                .when(!is_streaming && allow_pin, |row| {
                                     row.child(render_message_pin_button(
                                         theme,
                                         thread_id,
@@ -12398,5 +12457,36 @@ mod tests {
             &proj_handoff,
             &handoff_items
         ));
+    }
+
+    #[test]
+    fn wo211b_p1_5_thread_switch_loading_ux_suppresses_load_earlier_banner() {
+        let mut thread = make_thread("thr-switch-loading", Vec::new());
+        thread.transcript_loaded = false;
+        thread.total_transcript_items = 120;
+        thread.has_older_history = true;
+
+        let list_state = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
+        let grouping = ToolGroupViewState::new(Some(thread.id.clone()));
+
+        // While SelectThread is in flight (`!transcript_loaded && transcript.is_empty()`),
+        // we MUST enter the subtle loading state and suppress the misleading "加载更早历史" banner.
+        assert!(is_thread_transcript_loading(&thread));
+        assert!(
+            !grouping.show_load_earlier_banner(&list_state, Some(&thread.id), &thread),
+            "must suppress load-earlier banner while initial SelectThread is in flight"
+        );
+
+        // Once ThreadSelected arrives (`transcript_loaded = true`) with loaded messages,
+        // the loading state ends and the load-earlier banner becomes eligible again.
+        thread.transcript_loaded = true;
+        thread
+            .transcript
+            .push(TranscriptItem::user("u-1", "hello", "10:00"));
+        assert!(!is_thread_transcript_loading(&thread));
+        assert!(
+            grouping.show_load_earlier_banner(&list_state, Some(&thread.id), &thread),
+            "must restore load-earlier banner once transcript finishes loading"
+        );
     }
 }

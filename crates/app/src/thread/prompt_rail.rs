@@ -1572,6 +1572,10 @@ pub struct PromptNavigatorProps<'a> {
     pub active_anchor_index: Option<usize>,
     pub nav_state: &'a PromptNavigatorState,
     pub search_input: &'a Entity<InputState>,
+    /// Pre-fetched thumbnails for the currently previewed prompt's image attachments (`WO-211B` P1-5),
+    /// populated during outer `WorkbenchShell::render` so `render_free_preview_card` never calls
+    /// `shell.update(cx, ...)` re-entrantly while `WorkbenchShell` is leased.
+    pub preview_thumbs: &'a [Option<Arc<Image>>],
     pub transcript_vp: ViewportRect,
     /// Upper vertical clearance (DIP from top of transcript viewport, e.g. from open `Ctrl+F`
     /// find bar) so `prompt-nav-preview-card` clamps cleanly below it (`WO-184` × `WO-185`).
@@ -1834,13 +1838,13 @@ pub fn render_prompt_navigator_overlays(
             &theme,
             anchor,
             loaded_item,
+            props.preview_thumbs,
             pv_top_local,
             pv_right_offset,
             pv_w,
             max_preview_h,
             painted_bounds_cell,
             props.shell.clone(),
-            cx,
         ))
     } else {
         props.nav_state.clear_painted_preview_bounds();
@@ -2425,13 +2429,13 @@ fn render_free_preview_card(
     theme: &GpuiTheme,
     anchor: &ThreadPromptAnchor,
     loaded_item: Option<&TranscriptItem>,
+    preview_thumbs: &[Option<Arc<Image>>],
     top_local: f32,
     right_offset: f32,
     width: f32,
     max_height: f32,
     painted_bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
     shell: WeakEntity<WorkbenchShell>,
-    cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
     let slip = theme.wish_slip_colors();
 
@@ -2468,18 +2472,6 @@ fn render_free_preview_card(
             Vec::new(),
         )
     };
-
-    // Lazily fetch thumbnails ONLY for this single currently previewed prompt.
-    let mut preview_thumbs: Vec<Option<Arc<Image>>> = Vec::with_capacity(images.len());
-    if !images.is_empty()
-        && let Some(shell_entity) = shell.upgrade()
-    {
-        shell_entity.update(cx, |this, _| {
-            for att in &images {
-                preview_thumbs.push(this.ensure_thread_thumbnail(att));
-            }
-        });
-    }
 
     let has_body = !body_text.is_empty();
     let has_images = !images.is_empty();

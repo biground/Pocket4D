@@ -111,6 +111,76 @@ pub fn default_sqlite_db_path() -> PathBuf {
     workbench_core::store::default_workbench_db_path()
 }
 
+/// Returns the Crash Black Box log path `<data_dir>/p4d-crash.log` (`WO-211B` P1-5).
+pub(crate) fn crash_log_path_for_data_dir(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("p4d-crash.log")
+}
+
+/// Formats one self-contained panic crash record including UTC epoch timestamp, thread name,
+/// source location, panic message, and captured backtrace (`WO-211B` P1-5).
+pub(crate) fn format_crash_log_entry(
+    timestamp_ms: i64,
+    thread_name: &str,
+    location: Option<&str>,
+    message: &str,
+    backtrace: &str,
+) -> String {
+    let loc = location.unwrap_or("<unknown>");
+    let bt = backtrace.trim();
+    format!(
+        "=== p4d panic ===\ntimestamp_ms: {timestamp_ms}\nthread: {thread_name}\nlocation: {loc}\nmessage: {message}\nbacktrace:\n{bt}\n\n"
+    )
+}
+
+/// Best-effort append of a panic entry to `path`. Never panics if directory creation or I/O fails.
+pub(crate) fn append_crash_log_best_effort(path: &std::path::Path, entry: &str) {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(entry.as_bytes());
+        let _ = file.flush();
+    }
+}
+
+/// Installs the process-wide Crash Black Box panic hook writing to `log_path` while chaining to
+/// the previous panic hook (`WO-211B` P1-5).
+fn install_crash_panic_hook(log_path: PathBuf) {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let timestamp_ms = workbench_core::store::unix_epoch_ms();
+        let current = std::thread::current();
+        let thread_name = current.name().unwrap_or("<unnamed>");
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
+        let message = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "Box<dyn Any>".to_string()
+        };
+        let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+        let entry = format_crash_log_entry(
+            timestamp_ms,
+            thread_name,
+            location.as_deref(),
+            &message,
+            &backtrace,
+        );
+        append_crash_log_best_effort(&log_path, &entry);
+        prev_hook(info);
+    }));
+}
+
 fn shortcut_label(text: &str) -> String {
     if cfg!(target_os = "macos") {
         text.replace("Ctrl+", "⌘+")
@@ -1352,6 +1422,12 @@ fn main() {
     if automation.db_path.is_none() && automation.resolved_db_path().is_some() {
         let _ = workbench_core::store::migrate_default_data_dir_if_needed();
     }
+    let default_db_path = default_sqlite_db_path();
+    let crash_data_dir = default_db_path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    install_crash_panic_hook(crash_log_path_for_data_dir(&crash_data_dir));
     let resolved_db_path = automation.resolved_db_path();
     let theme_pref_path = resolved_db_path.as_deref().map(theme_preference_path_for_db);
     let effective_theme = if config.theme_explicit {
@@ -1850,5 +1926,50 @@ mod tests {
             cfg.resolved_db_path(),
             Some(PathBuf::from(r"D:\Temp\stress-50x2000.db"))
         );
+    }
+
+    #[test]
+    fn wo211b_p1_5_crash_black_box_format_and_best_effort_append() {
+        let dir = std::env::temp_dir().join(format!(
+            "p4d-wo211b-crash-log-{}-{}",
+            std::process::id(),
+            workbench_core::store::unix_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_path = crash_log_path_for_data_dir(&dir);
+        assert_eq!(log_path, dir.join("p4d-crash.log"));
+
+        let entry1 = format_crash_log_entry(
+            1_700_000_000_123,
+            "main",
+            Some("crates/app/src/thread/prompt_rail.rs:2477:9"),
+            "double_lease_panic",
+            "0: frame_a\n1: frame_b",
+        );
+        assert!(entry1.contains("timestamp_ms: 1700000000123"));
+        assert!(entry1.contains("thread: main"));
+        assert!(entry1.contains("location: crates/app/src/thread/prompt_rail.rs:2477:9"));
+        assert!(entry1.contains("message: double_lease_panic"));
+        assert!(entry1.contains("0: frame_a"));
+
+        let entry2 = format_crash_log_entry(
+            1_700_000_000_456,
+            "worker-1",
+            None,
+            "second panic",
+            "0: frame_c",
+        );
+        assert!(entry2.contains("location: <unknown>"));
+
+        append_crash_log_best_effort(&log_path, &entry1);
+        append_crash_log_best_effort(&log_path, &entry2);
+        let contents = std::fs::read_to_string(&log_path).expect("crash log must be written");
+        assert!(contents.contains("double_lease_panic"));
+        assert!(contents.contains("second panic"));
+
+        // Passing an unwritable path (existing directory itself) MUST NOT panic!
+        append_crash_log_best_effort(&dir, "must not panic on directory target");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

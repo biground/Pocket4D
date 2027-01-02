@@ -1292,12 +1292,11 @@ impl WorkbenchShell {
         self.pending_library_asset_jump = None;
         self.anchor_jump_highlight = None;
         self.anchor_jump_highlight_task = None;
-        let next_pinned_tid = if self.store.active_remote_thread.is_some() {
-            None
-        } else {
-            self.store.active_thread_id.as_deref()
-        };
-        if self.pinned_capsule.reset_for_thread_switch(next_pinned_tid) {
+        let next_pinned_key = self.store.active_pinned_outputs_key();
+        if self
+            .pinned_capsule
+            .reset_for_thread_switch(next_pinned_key.as_deref())
+        {
             self.pinned_jump_highlight = None;
             self.pinned_jump_highlight_task = None;
         }
@@ -3346,37 +3345,59 @@ impl WorkbenchShell {
     }
 
     /// Synchronizes the floating pinned output capsule against the O(1) visible `item_seq` range
-    /// of the active local thread using disjoint field borrows (`WO-190`, zero full-transcript scanning).
+    /// of the active display thread (local or remote) using disjoint field borrows (`WO-190`, `WO-211B`).
     pub(super) fn sync_pinned_capsule_fields(
         pinned_capsule: &mut crate::thread::pinned_capsule::PinnedCapsuleState,
         store: &WorkbenchStore,
         transcript: &crate::thread::TranscriptController,
     ) {
-        if store.active_remote_thread.is_some() {
+        let Some(pinned_key) = store.active_pinned_outputs_key() else {
             pinned_capsule.reset_for_thread_switch(None);
             return;
-        }
+        };
         let Some(thread) = store.active_display_thread() else {
             pinned_capsule.reset_for_thread_switch(None);
             return;
         };
-        let pinned = store.pinned_outputs_for(&thread.id);
+        let pinned = store.pinned_outputs_for(&pinned_key);
         let visible_seq = if pinned.is_empty() {
             None
         } else {
             transcript.visible_item_seq_range(store, thread)
         };
-        pinned_capsule.sync_with_viewport(&thread.id, pinned, visible_seq);
+        pinned_capsule.sync_with_viewport(&pinned_key, pinned, visible_seq);
     }
 
     /// Synchronizes the floating pinned output capsule against the O(1) visible `item_seq` range
-    /// of the active local thread (`WO-190`, zero full-transcript scanning).
+    /// of the active display thread (`WO-190`, `WO-211B`, zero full-transcript scanning).
     pub(super) fn sync_pinned_capsule_with_viewport(&mut self) {
         Self::sync_pinned_capsule_fields(&mut self.pinned_capsule, &self.store, &self.transcript);
     }
 
-    /// Toggles pin/unpin on a finalized local AI output (`WO-190`).
-    /// Strictly a local reading bookmark — never injected into model context.
+    /// Returns `true` when the currently displayed remote thread supports WO-209 pinned outputs.
+    pub(crate) fn active_remote_supports_pinned_outputs(&self) -> bool {
+        let Some(remote) = self.store.active_remote_thread.as_ref() else {
+            return false;
+        };
+        let key = remote.draft_key();
+        if let Some(&supported) = self.remote_pinned_outputs_supported.get(&key) {
+            if !supported {
+                return false;
+            }
+            if let Some(caps) = self
+                .store
+                .remote_capabilities_for(&remote.host_id, Some(&remote.shared_workspace_id))
+            {
+                return caps.capabilities.allow_send;
+            }
+            return true;
+        }
+        self.store
+            .remote_supports_pinned_outputs(&remote.host_id, Some(&remote.shared_workspace_id))
+    }
+
+    /// Toggles pin/unpin on a finalized AI output (local SQLite or remote WO-209 RPC, `WO-190`, `WO-211B`).
+    /// Strictly a reading bookmark — never injected into model context.
     pub fn toggle_pin_thread_output(
         &mut self,
         thread_id: String,
@@ -3384,7 +3405,57 @@ impl WorkbenchShell {
         raw_content: String,
         cx: &mut Context<Self>,
     ) {
-        if self.store.active_remote_thread.is_some() {
+        if let Some(remote) = self.store.active_remote_thread.clone() {
+            if !self.active_remote_supports_pinned_outputs() {
+                return;
+            }
+            let remote_key = remote.draft_key();
+            if self.store.is_thread_output_pinned(&remote_key, &item_id) {
+                self.unpin_active_thread_output(item_id, cx);
+                return;
+            }
+            let item_seq = remote
+                .thread
+                .find_transcript_item_index(&item_id)
+                .and_then(|raw_ix| self.store.item_seq_for_loaded_index(&remote.thread, raw_ix))
+                .unwrap_or(1);
+            let preview_text = workbench_core::model::extract_pinned_output_preview(&raw_content);
+            let now_ms = workbench_core::store::unix_epoch_ms();
+            let updated = self.store.pin_thread_output_for_key(
+                remote_key.clone(),
+                workbench_core::model::ThreadPinnedOutput {
+                    thread_id: remote.summary.thread_id.clone(),
+                    item_id: item_id.clone(),
+                    item_seq,
+                    preview_text: preview_text.clone(),
+                    pinned_at_ms: now_ms,
+                },
+            );
+            if self.core_handle.is_some() {
+                self.dispatch_core_command(UiCommand::SetRemotePinnedOutput {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    action: workbench_core::peer::RemotePinnedOutputAction::Pin {
+                        item_id,
+                        item_seq,
+                        preview_text,
+                    },
+                });
+            }
+            let visible_seq = self
+                .store
+                .active_display_thread()
+                .and_then(|t| self.transcript.visible_item_seq_range(&self.store, t));
+            self.pinned_capsule
+                .sync_with_viewport(&remote_key, &updated, visible_seq);
+            self.sync_prompt_nav_preview_top_clearance();
+            self.show_toast(
+                crate::theme::ToastTone::Success,
+                "已置顶远端输出（阅读书签，不注入上下文）",
+                cx,
+            );
+            cx.notify();
             return;
         }
         if self.store.is_thread_output_pinned(&thread_id, &item_id) {
@@ -3432,6 +3503,7 @@ impl WorkbenchShell {
             .and_then(|t| self.transcript.visible_item_seq_range(&self.store, t));
         self.pinned_capsule
             .sync_with_viewport(&thread_id, &updated, visible_seq);
+        self.sync_prompt_nav_preview_top_clearance();
         self.show_toast(
             crate::theme::ToastTone::Success,
             "已置顶此输出（本地书签，不注入上下文）",
@@ -3440,9 +3512,40 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Removes one pinned AI output from the active local thread (`WO-190`).
+    /// Removes one pinned AI output from the active thread (local or remote, `WO-190`, `WO-211B`).
     pub fn unpin_active_thread_output(&mut self, item_id: String, cx: &mut Context<Self>) {
-        if self.store.active_remote_thread.is_some() {
+        if let Some(remote) = self.store.active_remote_thread.clone() {
+            if !self.active_remote_supports_pinned_outputs() {
+                return;
+            }
+            let remote_key = remote.draft_key();
+            let removed_index = self
+                .store
+                .pinned_outputs_for(&remote_key)
+                .iter()
+                .position(|p| p.item_id == item_id);
+            let remaining = self.store.unpin_thread_output_local(&remote_key, &item_id);
+            if self.core_handle.is_some() {
+                self.dispatch_core_command(UiCommand::SetRemotePinnedOutput {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    action: workbench_core::peer::RemotePinnedOutputAction::Unpin { item_id },
+                });
+            }
+            self.pinned_capsule
+                .on_item_unpinned(&remaining, removed_index);
+            self.sync_prompt_nav_preview_top_clearance();
+            if remaining.is_empty() {
+                self.show_toast(
+                    crate::theme::ToastTone::Info,
+                    "已取消全部置顶，置顶胶囊已隐藏",
+                    cx,
+                );
+            } else {
+                self.show_toast(crate::theme::ToastTone::Info, "已取消置顶", cx);
+            }
+            cx.notify();
             return;
         }
         let Some(thread_id) = self.store.active_thread_id.clone() else {
@@ -3462,6 +3565,7 @@ impl WorkbenchShell {
         }
         self.pinned_capsule
             .on_item_unpinned(&remaining, removed_index);
+        self.sync_prompt_nav_preview_top_clearance();
         if remaining.is_empty() {
             self.show_toast(
                 crate::theme::ToastTone::Info,
@@ -3474,9 +3578,26 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Clears all pinned AI outputs for the active local thread (`WO-190`).
+    /// Clears all pinned AI outputs for the active thread (local or remote, `WO-190`, `WO-211B`).
     pub fn clear_all_pinned_outputs(&mut self, cx: &mut Context<Self>) {
-        if self.store.active_remote_thread.is_some() {
+        if let Some(remote) = self.store.active_remote_thread.clone() {
+            if !self.active_remote_supports_pinned_outputs() {
+                return;
+            }
+            let remote_key = remote.draft_key();
+            self.store.clear_thread_pinned_outputs_local(&remote_key);
+            self.pinned_capsule.on_cleared();
+            self.sync_prompt_nav_preview_top_clearance();
+            if self.core_handle.is_some() {
+                self.dispatch_core_command(UiCommand::SetRemotePinnedOutput {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    action: workbench_core::peer::RemotePinnedOutputAction::Clear,
+                });
+            }
+            self.show_toast(crate::theme::ToastTone::Info, "已清空全部置顶输出", cx);
+            cx.notify();
             return;
         }
         let Some(thread_id) = self.store.active_thread_id.clone() else {
@@ -3484,6 +3605,7 @@ impl WorkbenchShell {
         };
         self.store.clear_thread_pinned_outputs_local(&thread_id);
         self.pinned_capsule.on_cleared();
+        self.sync_prompt_nav_preview_top_clearance();
         if self.core_handle.is_some() && !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
             self.dispatch_core_command(UiCommand::ClearThreadPinnedOutputs { thread_id });
         }
@@ -3492,12 +3614,7 @@ impl WorkbenchShell {
     }
 
     pub fn toggle_pinned_capsule_list(&mut self, cx: &mut Context<Self>) {
-        let has_pins = self.store.active_remote_thread.is_none()
-            && self
-                .store
-                .active_thread_id
-                .as_deref()
-                .is_some_and(|tid| !self.store.pinned_outputs_for(tid).is_empty());
+        let has_pins = !self.store.active_display_pinned_outputs().is_empty();
         if !has_pins {
             self.pinned_capsule.list_open = false;
         } else {
@@ -3514,30 +3631,18 @@ impl WorkbenchShell {
     }
 
     /// Click on the capsule main body: jumps to the currently displayed pinned output and
-    /// immediately advances the capsule preview to the next entry (`3 -> 2 -> 1 -> 3`, `WO-190`).
+    /// immediately advances the capsule preview to the next entry (`3 -> 2 -> 1 -> 3`, `WO-190`, `WO-211B`).
     pub fn on_click_pinned_capsule_cycle(&mut self, cx: &mut Context<Self>) {
-        if self.store.active_remote_thread.is_some() {
-            return;
-        }
-        let Some(thread_id) = self.store.active_thread_id.clone() else {
-            return;
-        };
-        let pinned = self.store.pinned_outputs_for(&thread_id).to_vec();
+        let pinned = self.store.active_display_pinned_outputs().to_vec();
         let Some(target) = self.pinned_capsule.on_cycle_click(&pinned) else {
             return;
         };
         self.jump_to_pinned_output(target, cx);
     }
 
-    /// Click on a specific row inside the expanded "全部置顶清单" dropdown (`WO-190`).
+    /// Click on a specific row inside the expanded "全部置顶清单" dropdown (`WO-190`, `WO-211B`).
     pub fn jump_to_pinned_output_from_list(&mut self, item_id: String, cx: &mut Context<Self>) {
-        if self.store.active_remote_thread.is_some() {
-            return;
-        }
-        let Some(thread_id) = self.store.active_thread_id.clone() else {
-            return;
-        };
-        let pinned = self.store.pinned_outputs_for(&thread_id).to_vec();
+        let pinned = self.store.active_display_pinned_outputs().to_vec();
         let Some(target) = self.pinned_capsule.on_list_item_pick(&pinned, &item_id) else {
             return;
         };
@@ -3569,7 +3674,43 @@ impl WorkbenchShell {
             return;
         }
 
-        if !is_remote && (has_in_memory_archived || self.core_handle.is_none()) {
+        if is_remote {
+            if let Some(remote) = self.store.active_remote_thread.clone()
+                && self.core_handle.is_some()
+                && remote.thread.has_more_history()
+            {
+                let remote_key = remote.draft_key();
+                let before_seq = earliest_loaded_seq
+                    .or_else(|| remote.items_by_seq.keys().next().copied());
+                let span = before_seq
+                    .map(|b| b.saturating_sub(target.item_seq).max(1) as usize + 12)
+                    .unwrap_or(DEFAULT_TRANSCRIPT_PAGE_SIZE);
+                let limit = span.clamp(DEFAULT_TRANSCRIPT_PAGE_SIZE, 500);
+                self.pending_history_anchor = None;
+                self.pending_newer_history_thread = None;
+                self.pending_prompt_anchor_jump = None;
+                self.find_bar.pending_jump = None;
+                self.pinned_capsule.pending_jump = Some(
+                    crate::thread::pinned_capsule::PendingPinnedJump {
+                        thread_id: remote_key,
+                        item_id: target.item_id.clone(),
+                        item_seq: target.item_seq,
+                    },
+                );
+                self.dispatch_core_command(UiCommand::LoadRemoteTranscriptPage {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    before_seq,
+                    after_seq: None,
+                    limit,
+                });
+                cx.notify();
+            }
+            return;
+        }
+
+        if has_in_memory_archived || self.core_handle.is_none() {
             let prepended = self
                 .store
                 .load_earlier_history_until_item(&thread_id, &target.item_id);
@@ -3586,7 +3727,7 @@ impl WorkbenchShell {
             return;
         }
 
-        if self.core_handle.is_some() && !is_remote {
+        if self.core_handle.is_some() {
             self.pending_history_anchor = None;
             self.pending_newer_history_thread = None;
             self.pending_prompt_anchor_jump = None;
@@ -3622,26 +3763,53 @@ impl WorkbenchShell {
 
     pub(super) fn complete_pending_pinned_jump_if_ready(
         &mut self,
-        thread_id: &str,
+        thread_key: &str,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(pending) = self
             .pinned_capsule
             .pending_jump
             .as_ref()
-            .filter(|p| p.thread_id == thread_id)
+            .filter(|p| p.thread_id == thread_key)
             .cloned()
         else {
+            return false;
+        };
+        let active_key = self.store.active_pinned_outputs_key();
+        if active_key.as_deref() != Some(thread_key) {
+            return false;
+        }
+        let Some(display_tid) = self.store.active_display_thread().map(|t| t.id.clone()) else {
             return false;
         };
         let is_loaded = self
             .store
             .active_display_thread()
-            .filter(|t| t.id == thread_id)
             .is_some_and(|t| t.find_transcript_item_index(&pending.item_id).is_some());
         if is_loaded {
             self.pinned_capsule.pending_jump = None;
-            return self.reveal_and_highlight_pinned_output(thread_id, &pending.item_id, cx);
+            return self.reveal_and_highlight_pinned_output(&display_tid, &pending.item_id, cx);
+        }
+        if let Some(remote) = self.store.active_remote_thread.clone() {
+            if self.core_handle.is_some()
+                && remote.thread.has_more_history()
+                && let Some(earliest) = remote.thread.earliest_loaded_seq
+                && pending.item_seq < earliest
+            {
+                let span = earliest.saturating_sub(pending.item_seq).max(1) as usize + 12;
+                let limit = span.clamp(DEFAULT_TRANSCRIPT_PAGE_SIZE, 500);
+                self.dispatch_core_command(UiCommand::LoadRemoteTranscriptPage {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    before_seq: Some(earliest),
+                    after_seq: None,
+                    limit,
+                });
+                return false;
+            }
+            self.pinned_capsule.pending_jump = None;
+            return false;
         }
         if self
             .store
@@ -3884,12 +4052,7 @@ impl WorkbenchShell {
 
     #[inline]
     pub(super) fn sync_prompt_nav_preview_top_clearance(&mut self) {
-        let has_pins = self.store.active_remote_thread.is_none()
-            && self
-                .store
-                .active_thread_id
-                .as_deref()
-                .is_some_and(|tid| !self.store.pinned_outputs_for(tid).is_empty());
+        let has_pins = !self.store.active_display_pinned_outputs().is_empty();
         self.prompt_nav.preview_top_clearance_px =
             crate::thread::pinned_capsule::compute_preview_top_clearance_px(
                 &self.find_bar,

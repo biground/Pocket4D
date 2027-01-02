@@ -3073,8 +3073,9 @@ impl CoreWorker {
             UiCommand::LoadRemoteCapabilities {
                 host_id,
                 shared_workspace_id,
+                refresh,
             } => {
-                self.dispatch_load_remote_capabilities(&host_id, shared_workspace_id);
+                self.dispatch_load_remote_capabilities(&host_id, shared_workspace_id, refresh);
                 Ok(None)
             }
             UiCommand::UpdateRemoteThreadConfig {
@@ -3177,6 +3178,7 @@ impl CoreWorker {
                 shared_workspace_id,
                 content,
                 references,
+                steer,
                 draft_key,
                 draft_version,
                 submission_id,
@@ -3190,6 +3192,7 @@ impl CoreWorker {
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    steer,
                     draft_key,
                     draft_version,
                     submission_id,
@@ -3203,6 +3206,7 @@ impl CoreWorker {
                 content,
                 references,
                 annotations,
+                steer,
                 draft_key,
                 draft_version,
                 submission_id,
@@ -3216,6 +3220,7 @@ impl CoreWorker {
                     annotations,
                     Vec::new(),
                     Vec::new(),
+                    steer,
                     draft_key,
                     draft_version,
                     submission_id,
@@ -3231,6 +3236,7 @@ impl CoreWorker {
                 annotations,
                 images,
                 files,
+                steer,
                 draft_key,
                 draft_version,
                 submission_id,
@@ -3244,9 +3250,62 @@ impl CoreWorker {
                     annotations,
                     images,
                     files,
+                    steer,
                     draft_key,
                     draft_version,
                     submission_id,
+                );
+                Ok(None)
+            }
+            UiCommand::LoadRemoteContextProposals {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+            } => {
+                self.dispatch_load_remote_context_proposals(
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                );
+                Ok(None)
+            }
+            UiCommand::ResolveRemoteContextProposal {
+                operation_id,
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                proposal_id,
+                decision,
+            } => {
+                self.dispatch_resolve_remote_context_proposal(
+                    operation_id,
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                    &proposal_id,
+                    decision,
+                );
+                Ok(None)
+            }
+            UiCommand::LoadRemotePinnedOutputs {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+            } => {
+                self.dispatch_load_remote_pinned_outputs(&host_id, &thread_id, shared_workspace_id);
+                Ok(None)
+            }
+            UiCommand::SetRemotePinnedOutput {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                action,
+            } => {
+                self.dispatch_set_remote_pinned_output(
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                    action,
                 );
                 Ok(None)
             }

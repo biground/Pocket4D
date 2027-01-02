@@ -4947,14 +4947,53 @@ impl RemoteFileBrowserState {
         if !self.matches_scope(host_id, shared_workspace_id) {
             return false;
         }
-        if self.loading_dir.as_deref() == Some(relative_path.as_str()) {
+        let was_panel_loading = self.loading_dir.as_deref() == Some(relative_path.as_str());
+        if was_panel_loading {
             self.loading_dir = None;
         }
         self.dir_error = None;
         self.permission_denied = false;
-        self.current_dir = relative_path.clone();
+        if was_panel_loading || (relative_path.is_empty() && self.loaded_dirs.is_empty()) {
+            self.current_dir = relative_path.clone();
+        }
         self.loaded_dirs.insert(relative_path, entries);
         true
+    }
+
+    /// Collects all cached non-directory relative paths across `loaded_dirs` for the active
+    /// `(host_id, shared_workspace_id)` scope so `@file` completion reuses the remote `list_dir`
+    /// RPC cache without ever reading local disk (`WO-211B`).
+    pub fn collect_cached_file_paths(
+        &self,
+        host_id: &str,
+        shared_workspace_id: &str,
+    ) -> Vec<String> {
+        if !self.matches_scope(host_id, shared_workspace_id) {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        for entries in self.loaded_dirs.values() {
+            for entry in entries {
+                if !entry.is_dir && !entry.relative_path.trim().is_empty() {
+                    seen.insert(entry.relative_path.clone());
+                }
+            }
+        }
+        seen.into_iter().collect()
+    }
+
+    /// Returns `true` when `dir_rel` (`""` for root, or `"src/app"`) is a known directory in the
+    /// remote `list_dir` cache for `(host_id, shared_workspace_id)` (`WO-211B`).
+    pub fn is_known_dir(&self, host_id: &str, shared_workspace_id: &str, dir_rel: &str) -> bool {
+        if !self.matches_scope(host_id, shared_workspace_id) {
+            return false;
+        }
+        if dir_rel.is_empty() {
+            return true;
+        }
+        self.loaded_dirs
+            .values()
+            .any(|entries| entries.iter().any(|e| e.is_dir && e.relative_path == dir_rel))
     }
 
     #[allow(clippy::too_many_arguments)]

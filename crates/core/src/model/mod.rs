@@ -6282,7 +6282,7 @@ impl WorkbenchStore {
         is_scanning_skills: bool,
         folded_manually_expanded: bool,
     ) -> SlashMenuProjection {
-        let is_remote = self.active_remote_thread.is_some();
+        let is_remote = self.is_remote_composer_target();
         let active_harness = self.active_harness();
         if is_remote {
             return SlashMenuProjection::build_unified(
@@ -7412,6 +7412,8 @@ impl WorkbenchStore {
     }
 
     pub fn apply_remote_thread_closed(&mut self, host_id: &str, thread_id: &str) -> bool {
+        let key = Self::remote_draft_key(host_id, thread_id);
+        self.pinned_outputs.remove(&key);
         if self
             .active_remote_thread
             .as_ref()
@@ -7425,7 +7427,8 @@ impl WorkbenchStore {
     }
 
     pub fn close_active_remote_thread(&mut self) -> bool {
-        if self.active_remote_thread.take().is_some() {
+        if let Some(closed) = self.active_remote_thread.take() {
+            self.pinned_outputs.remove(&closed.draft_key());
             self.bump_transcript_revision();
             true
         } else {
@@ -10905,6 +10908,115 @@ impl WorkbenchStore {
             .unwrap_or(&[])
     }
 
+    /// Canonical key in `self.pinned_outputs` for the currently displayed thread (`thread_id` for
+    /// local threads; `remote::<host_id>::<thread_id>` for remote threads so colliding remote
+    /// thread IDs across hosts stay strictly isolated, `WO-211B`).
+    pub fn active_pinned_outputs_key(&self) -> Option<String> {
+        if let Some(ref remote) = self.active_remote_thread {
+            Some(remote.draft_key())
+        } else {
+            self.active_thread_id.clone()
+        }
+    }
+
+    /// Returns the active display thread's pinned outputs (local or remote, `WO-211B`).
+    pub fn active_display_pinned_outputs(&self) -> &[ThreadPinnedOutput] {
+        self.active_pinned_outputs_key()
+            .as_deref()
+            .map(|key| self.pinned_outputs_for(key))
+            .unwrap_or(&[])
+    }
+
+    /// Returns `true` when `item_id` is pinned on the currently displayed thread (local or remote).
+    pub fn active_display_is_output_pinned(&self, item_id: &str) -> bool {
+        self.active_display_pinned_outputs()
+            .iter()
+            .any(|p| p.item_id == item_id)
+    }
+
+    /// Returns `true` when the paired remote host advertises WO-209 `pinned_outputs_v1` and allows
+    /// sending/mutating pinned bookmarks (`WO-211B`).
+    pub fn remote_supports_pinned_outputs(
+        &self,
+        host_id: &str,
+        shared_workspace_id: Option<&str>,
+    ) -> bool {
+        self.remote_capabilities_for(host_id, shared_workspace_id)
+            .is_some_and(|c| {
+                c.capabilities.allow_send
+                    && c.features
+                        .iter()
+                        .any(|f| f == crate::peer::FEATURE_PINNED_OUTPUTS_V1)
+            })
+    }
+
+    /// Returns `true` when the paired remote host advertises WO-207 `context_proposals_v1` (`WO-211B`).
+    pub fn remote_supports_context_proposals(
+        &self,
+        host_id: &str,
+        shared_workspace_id: Option<&str>,
+    ) -> bool {
+        self.remote_capabilities_for(host_id, shared_workspace_id)
+            .is_some_and(|c| {
+                c.features
+                    .iter()
+                    .any(|f| f == crate::peer::FEATURE_CONTEXT_PROPOSALS_V1)
+            })
+    }
+
+    /// Returns `true` when the paired remote host advertises `remote_steer_v1` and grants
+    /// `allow_steer` (`WO-211B`).
+    pub fn remote_supports_steer(
+        &self,
+        host_id: &str,
+        shared_workspace_id: Option<&str>,
+    ) -> bool {
+        self.remote_capabilities_for(host_id, shared_workspace_id)
+            .is_some_and(|c| {
+                c.capabilities.allow_steer
+                    && c.features
+                        .iter()
+                        .any(|f| f == crate::peer::FEATURE_REMOTE_STEER_V1)
+            })
+    }
+
+    /// Applies an authoritative remote pinned output list into `self.pinned_outputs` under the
+    /// host-scoped `remote::<host_id>::<thread_id>` key (`WO-211B`).
+    pub fn apply_remote_pinned_outputs_updated(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        pinned_outputs: Vec<ThreadPinnedOutput>,
+    ) {
+        let key = Self::remote_draft_key(host_id, thread_id);
+        self.apply_thread_pinned_outputs_updated(key, pinned_outputs);
+    }
+
+    /// Optimistically inserts or updates a pinned AI output under an explicit store key (local
+    /// `thread_id` or host-scoped `remote::<host_id>::<thread_id>`, `WO-211B`).
+    pub fn pin_thread_output_for_key(
+        &mut self,
+        key: String,
+        mut output: ThreadPinnedOutput,
+    ) -> Vec<ThreadPinnedOutput> {
+        output.preview_text = extract_pinned_output_preview(&output.preview_text);
+        let entry = self.pinned_outputs.entry(key).or_default();
+        if let Some(existing) = entry.iter_mut().find(|p| p.item_id == output.item_id) {
+            *existing = output;
+        } else {
+            entry.push(output);
+        }
+        entry.sort_by(|a, b| {
+            a.item_seq
+                .cmp(&b.item_seq)
+                .then_with(|| a.pinned_at_ms.cmp(&b.pinned_at_ms))
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
+        let snapshot = entry.clone();
+        self.bump_transcript_revision();
+        snapshot
+    }
+
     /// Returns `true` when `item_id` in `thread_id` is currently pinned as a reading bookmark (`WO-190`).
     pub fn is_thread_output_pinned(&self, thread_id: &str, item_id: &str) -> bool {
         self.pinned_outputs_for(thread_id)
@@ -11002,6 +11114,17 @@ impl WorkbenchStore {
     /// without scanning the transcript (`WO-190`).
     pub fn item_seq_for_loaded_index(&self, thread: &ThreadSummary, raw_index: usize) -> Option<i64> {
         let item = thread.transcript.get(raw_index)?;
+        if let Some(ref remote) = self.active_remote_thread
+            && (std::ptr::eq(&remote.thread, thread) || remote.summary.thread_id == thread.id)
+        {
+            if let Some(seq) = remote.items_by_seq.iter().find_map(|(&seq, entry)| {
+                (seq < crate::peer::remote_view::PROVISIONAL_REMOTE_ITEM_SEQ_BASE
+                    && entry.item.id() == item.id())
+                .then_some(seq)
+            }) {
+                return Some(seq);
+            }
+        }
         if self.active_thread_id.as_deref() == Some(thread.id.as_str())
             && let Some(&seq) = self.active_thread_item_seqs.get(item.id())
         {

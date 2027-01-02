@@ -13434,3 +13434,604 @@ fn wo211a_gpui_remote_lightbox_p0_01_p2_01_p2_02_and_p0_02_p1_01_p1_02_e2e() {
         .expect("GPUI interactive test timed out")
         .expect("GPUI interactive test failed");
 }
+
+#[test]
+fn wo211b_p1_4_remote_files_state_mention_cache_does_not_clobber_current_dir() {
+    use workbench_core::peer::RemoteDirEntry;
+
+    let mut remote_files = crate::right_panel::files::RemoteFileBrowserState::default();
+    remote_files.sync_scope(Some(("host-1".to_string(), "sws-1".to_string())));
+
+    // Initial root load populates cache and sets current_dir = "".
+    remote_files.apply_dir_loaded(
+        "host-1",
+        "sws-1",
+        String::new(),
+        vec![
+            RemoteDirEntry {
+                name: "src".into(),
+                relative_path: "src".into(),
+                is_dir: true,
+                size_bytes: None,
+            },
+            RemoteDirEntry {
+                name: "Cargo.toml".into(),
+                relative_path: "Cargo.toml".into(),
+                is_dir: false,
+                size_bytes: Some(512),
+            },
+        ],
+    );
+    assert_eq!(remote_files.current_dir, "");
+    assert!(remote_files.is_known_dir("host-1", "sws-1", "src"));
+
+    // Simulate a background `@file` mention query loading `src` WITHOUT the right panel requesting navigation.
+    remote_files.apply_dir_loaded(
+        "host-1",
+        "sws-1",
+        "src".into(),
+        vec![RemoteDirEntry {
+            name: "main.rs".into(),
+            relative_path: "src/main.rs".into(),
+            is_dir: false,
+            size_bytes: Some(1024),
+        }],
+    );
+    assert_eq!(
+        remote_files.current_dir, "",
+        "background @file list_dir load MUST NOT hijack right panel's current_dir"
+    );
+    let paths = remote_files.collect_cached_file_paths("host-1", "sws-1");
+    assert_eq!(
+        paths,
+        vec!["Cargo.toml".to_string(), "src/main.rs".to_string()]
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn wo211b_gpui_remote_parity_proposals_pins_at_file_and_crash_safety() {
+    use std::io::Cursor;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use gpui::{Image, ImageFormat};
+    use image::{ImageFormat as RasterFormat, Rgba, RgbaImage};
+    use workbench_core::command::{CoreEvent, CoreRuntime, CoreRuntimeConfig};
+    use workbench_core::context::{
+        ContextProposal, ContextProposalPayload, ContextProposalStatus, FactKind, FactScopeKind,
+    };
+    use workbench_core::model::{
+        HarnessKind, ImageAttachment, RemoteNewThreadDraft, SequencedTranscriptItem,
+        SlashSkillEntry, SlashSkillSource, ThinkingLevel, ThreadPinnedOutput, ThreadRunState,
+        ThreadSummary, TranscriptItem, TranscriptPage, TurnMetrics, WorkspaceProject, sha256_hex,
+    };
+    use workbench_core::peer::{
+        FEATURE_CONTEXT_PROPOSALS_V1, FEATURE_PINNED_OUTPUTS_V1, FEATURE_REMOTE_STEER_V1,
+        PeerCapabilities, RemoteCapabilitiesResponse, RemoteDirEntry, RemoteThreadSummary,
+        RemoteThreadViewUpdate,
+    };
+    use workbench_core::theme::ThemeMode;
+
+    use crate::theme::{FontConfig, GpuiTheme, apply_theme_mode, init_theme_preference};
+    use crate::window::LaunchConfig;
+    use crate::AutomationConfig;
+
+    let mut png_bytes = Vec::new();
+    RgbaImage::from_pixel(32, 32, Rgba([40, 120, 220, 255]))
+        .write_to(&mut Cursor::new(&mut png_bytes), RasterFormat::Png)
+        .expect("encode test png");
+    let png_sha = sha256_hex(&png_bytes);
+    let img_att = ImageAttachment {
+        id: "img-wo211b-1".into(),
+        rel_path: "img-wo211b-1.png".into(),
+        mime_type: "image/png".into(),
+        byte_len: png_bytes.len() as u64,
+        width: 32,
+        height: 32,
+        sha256: png_sha.clone(),
+        file_name: Some("preview.png".into()),
+    };
+
+    let core_cfg = CoreRuntimeConfig::default()
+        .with_control_pipe(false)
+        .with_os_scheduler_sync(false)
+        .with_publish_schedule_endpoint(false)
+        .with_managed_skill_sync(false)
+        .with_managed_pi_extension(false);
+    let core_handle = Arc::new(CoreRuntime::spawn_in_memory(core_cfg));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+    gpui_platform::application().run(move |cx| {
+        gpui_component::init(cx);
+        let fonts = FontConfig::detect(cx);
+        cx.set_global(GpuiTheme::new(ThemeMode::Dark, fonts));
+        init_theme_preference(ThemeMode::Dark, None, cx);
+        apply_theme_mode(ThemeMode::Dark, cx);
+        crate::settings::updater::init_app_updater(cx);
+
+        let options = gpui::WindowOptions {
+            show: false,
+            focus: false,
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                gpui::point(gpui::px(0.), gpui::px(0.)),
+                gpui::size(gpui::px(1280.), gpui::px(800.)),
+            ))),
+            ..Default::default()
+        };
+        let core_for_win = Arc::clone(&core_handle);
+        let done_tx_inner = done_tx.clone();
+        let png_bytes = png_bytes.clone();
+        let img_att = img_att.clone();
+
+        let opened = cx.open_window(options, move |window, cx| {
+            let launch_cfg = LaunchConfig::default();
+            let auto_cfg = AutomationConfig::default();
+            let shell = cx.new(|cx| {
+                WorkbenchShell::new(
+                    &launch_cfg,
+                    &auto_cfg,
+                    Some(Arc::clone(&core_for_win)),
+                    None,
+                    false,
+                    window,
+                    cx,
+                )
+            });
+
+            let shell_for_async = shell.clone();
+            let done_tx_async = done_tx_inner.clone();
+            let png_bytes_async = png_bytes.clone();
+            let img_att_async = img_att.clone();
+
+            window
+                .spawn(cx, async move |cx| {
+                    let _ = cx.update(|window, _| {
+                        window.resize(gpui::size(gpui::px(1280.), gpui::px(800.)));
+                    });
+                    let resize_deadline = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < resize_deadline {
+                        let ready = cx
+                            .update(|window, _| {
+                                let sz = window.viewport_size();
+                                sz.width >= gpui::px(900.) && sz.height >= gpui::px(500.)
+                            })
+                            .unwrap_or(false);
+                        if ready {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(15))
+                            .await;
+                    }
+                    let run_res = cx.update(|window, cx| {
+                        // =========================================================================
+                        // 1. P1-5 Crash #1 & Crash #2: Prompt Navigator with image preview card +
+                        //    real ScrollEvent on `prompt_nav.list_state` MUST NOT double-lease
+                        //    WorkbenchShell or re-entrantly borrow `ListState::item_count`!
+                        // =========================================================================
+                        shell_for_async.update(cx, |this, cx| {
+                            this._core_event_task = None;
+                            let thumb = Arc::new(Image::from_bytes(
+                                ImageFormat::Png,
+                                png_bytes_async.clone(),
+                            ));
+                            this.thread_thumb_cache
+                                .insert(img_att_async.sha256.clone(), thumb);
+
+                            let ws_id = "ws-wo211b-local".to_string();
+                            if !this.store.workspaces.iter().any(|w| w.id == ws_id) {
+                                this.store.workspaces.push(WorkspaceProject {
+                                    id: ws_id.clone(),
+                                    name: "local-ws".into(),
+                                    path: "C:/local-ws".into(),
+                                    short_badge: "LW".into(),
+                                    last_active_label: "刚刚".into(),
+                                    worktree_policy: Default::default(),
+                                    is_unity_project: false,
+                                });
+                            }
+                            this.store.active_workspace_id = ws_id.clone();
+
+                            let mut transcript = Vec::new();
+                            for idx in 0..24 {
+                                let mut item = TranscriptItem::user(
+                                    format!("u-nav-{idx}"),
+                                    format!("提问 #{idx} 包含图片附件用于验证预览与滚动"),
+                                    "12:00",
+                                );
+                                if idx == 23
+                                    && let TranscriptItem::UserMessage { images, .. } = &mut item
+                                {
+                                    images.push(img_att_async.clone());
+                                }
+                                transcript.push(item);
+                                transcript.push(TranscriptItem::assistant(
+                                    format!("a-nav-{idx}"),
+                                    format!("回复 #{idx}"),
+                                    "12:01",
+                                    false,
+                                ));
+                            }
+                            let tid = "thr-wo211b-local-nav".to_string();
+                            let total = transcript.len();
+                            this.store.threads.push(ThreadSummary {
+                                id: tid.clone(),
+                                workspace_id: ws_id,
+                                title: "Local Prompt Nav Crash Test".into(),
+                                harness: HarnessKind::Codex,
+                                native_session_id: None,
+                                model_id: Some("gpt-5.4".into()),
+                                thinking_level: None,
+                                permission_mode: None,
+                                state: ThreadRunState::Completed,
+                                updated_label: "刚刚".into(),
+                                updated_at_ms: 1000,
+                                turn_metrics: TurnMetrics::empty(),
+                                pending_interactions: Vec::new(),
+                                transcript,
+                                archived_history_pages: Vec::new(),
+                                total_transcript_items: total,
+                                earliest_loaded_seq: Some(1),
+                                latest_loaded_seq: Some(total as i64),
+                                has_older_history: false,
+                                has_newer_history: false,
+                                transcript_loaded: true,
+                                turn_changes: Vec::new(),
+                                parent_thread_id: None,
+                                delegation_request_id: None,
+                                delegation_phase: None,
+                                has_unread_changes: false,
+                            });
+                            this.store.active_thread_id = Some(tid);
+                            this.refresh_cached_prompt_anchors();
+                            this.open_prompt_navigator(true, None, cx);
+                            let last_anchor_ix = this.cached_prompt_anchors.anchors().len() - 1;
+                            this.prompt_nav.set_preview(
+                                last_anchor_ix,
+                                last_anchor_ix,
+                                Some(220.0),
+                                180.0,
+                            );
+                        });
+
+                        // Full GPUI render + layout + prepaint + paint with image-containing preview card open!
+                        // Previously panicked at `entity_map.rs:192` (`double_lease_panic(update, WorkbenchShell)`)!
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+
+                        // Dispatch a REAL mouse-wheel scroll event directly onto `prompt_nav.list_state`
+                        // so GPUI's `List::paint` handler holds `list_state.0.borrow_mut()` while invoking
+                        // `scroll_handler`. Previously panicked at `elements/list.rs:461` (`ListState::item_count`)!
+                        let prompt_nav_bounds = {
+                            let s = shell_for_async.read(cx);
+                            let b = s.prompt_nav.list_state.viewport_bounds();
+                            assert!(
+                                b.size.width > gpui::px(0.) && b.size.height > gpui::px(0.),
+                                "prompt_nav list must have painted non-empty bounds: b={b:?}, vp={:?}, open={}, items={}, anchors={}, transcript_b={:?}",
+                                window.viewport_size(),
+                                s.prompt_nav.is_open(),
+                                s.prompt_nav.list_state.item_count(),
+                                s.cached_prompt_anchors.anchors().len(),
+                                s.transcript.list_state.viewport_bounds(),
+                            );
+                            b
+                        };
+                        let _ = window.dispatch_event(
+                            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                                position: prompt_nav_bounds.center(),
+                                delta: gpui::ScrollDelta::Pixels(gpui::point(
+                                    gpui::px(0.),
+                                    gpui::px(120.),
+                                )),
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+
+                        // =========================================================================
+                        // 2. P1-4: Remote New-Thread Draft isolation & remote `@file` cache completion
+                        // =========================================================================
+                        shell_for_async.update(cx, |this, cx| {
+                            this.slash_discovered_skills.push(SlashSkillEntry {
+                                name: "local-only-skill".into(),
+                                description: "Must not leak into remote draft".into(),
+                                source: SlashSkillSource::Workspace,
+                                skill_md_path: Some("C:/local/SKILL.md".into()),
+                            });
+                            this.mention_scanned_files = vec!["local-secret-file.rs".into()];
+                            this.mention_scanned_workspace_root = Some("C:/local-ws".into());
+
+                            this.store.remote_new_thread_draft = Some(RemoteNewThreadDraft {
+                                host_id: "host-p1-4".into(),
+                                host_display_name: "RemoteBox".into(),
+                                shared_workspace_id: "sws-p1-4".into(),
+                                workspace_name: "app".into(),
+                                harness: HarnessKind::Agy,
+                                model_id: Some("gemini-3-pro".into()),
+                                thinking_level: ThinkingLevel::Medium,
+                                permission_mode: None,
+                            });
+                            this.store.active_remote_thread = None;
+                            assert!(this.store.is_remote_composer_target());
+
+                            // Slash completion on remote new-thread draft must NOT leak local skills.
+                            this.composer_textarea.update(cx, |ta, cx| {
+                                ta.set_value("/local", window, cx);
+                                ta.set_selected_range(6..6, cx);
+                            });
+                            let slash = this.compute_slash_overlay_state(cx);
+                            assert!(
+                                slash.projection.skills.is_empty(),
+                                "remote new-thread draft must not leak local skills: {:?}",
+                                slash.projection.skills
+                            );
+
+                            // Entering remote `@` sources clears local scanned files and syncs remote scope.
+                            this.ensure_mention_sources_loaded(cx);
+                            assert!(
+                                this.mention_scanned_files.is_empty(),
+                                "remote draft must clear local scanned mention files"
+                            );
+
+                            // Seed remote `list_dir` cache and check `@file` completion returns ONLY remote files!
+                            let mut refresh_anchors = false;
+                            this.apply_core_event(
+                                CoreEvent::RemoteWorkspaceDirLoaded {
+                                    host_id: "host-p1-4".into(),
+                                    shared_workspace_id: "sws-p1-4".into(),
+                                    relative_path: String::new(),
+                                    entries: vec![RemoteDirEntry {
+                                        name: "remote_lib.rs".into(),
+                                        relative_path: "remote_lib.rs".into(),
+                                        is_dir: false,
+                                        size_bytes: Some(256),
+                                    }],
+                                },
+                                &mut refresh_anchors,
+                                window,
+                                cx,
+                            );
+                            this.composer_textarea.update(cx, |ta, cx| {
+                                ta.set_value("@remote", window, cx);
+                                ta.set_selected_range(7..7, cx);
+                            });
+                            let mention = this.compute_mention_overlay_state(cx);
+                            assert!(
+                                mention.open,
+                                "remote @file overlay must open from remote list_dir cache"
+                            );
+                            assert_eq!(
+                                mention.projection.files,
+                                vec!["remote_lib.rs".to_string()]
+                            );
+
+                            this.composer_textarea.update(cx, |ta, cx| {
+                                ta.set_value("@local-secret", window, cx);
+                                ta.set_selected_range(13..13, cx);
+                            });
+                            let leak_check = this.compute_mention_overlay_state(cx);
+                            assert!(
+                                leak_check.projection.files.is_empty(),
+                                "remote draft @file must NEVER leak local workspace files: {:?}",
+                                leak_check.projection.files
+                            );
+                            this.composer_textarea
+                                .update(cx, |ta, cx| ta.set_value("", window, cx));
+                        });
+
+                        // =========================================================================
+                        // 3. P1-1 & P1-2: Remote Context Proposals Tray + Remote Pinned Output Capsule
+                        // =========================================================================
+                        let remote_summary = RemoteThreadSummary {
+                            host_id: "host-p1-12".into(),
+                            shared_workspace_id: "sws-p1-12".into(),
+                            thread_id: "rthr-p1-12".into(),
+                            title: "Remote Parity Thread".into(),
+                            harness: HarnessKind::Codex,
+                            model_id: Some("gpt-5.4".into()),
+                            thinking_level: None,
+                            permission_mode: None,
+                            state: ThreadRunState::Idle,
+                            updated_label: "刚刚".into(),
+                            updated_at_ms: 2000,
+                            total_transcript_items: 2,
+                            parent_thread_id: None,
+                            delegation_request_id: None,
+                            delegation_phase: None,
+                            pending_interaction_count: 0,
+                            is_pinned: false,
+                            scheduled_task_id: None,
+                            scheduled_task_name: None,
+                            archived_at_ms: None,
+                            active_watch_count: 0,
+                        };
+                        let remote_key =
+                            workbench_core::model::WorkbenchStore::remote_draft_key(
+                                "host-p1-12",
+                                "rthr-p1-12",
+                            );
+
+                        shell_for_async.update(cx, |this, cx| {
+                            this.store.remote_new_thread_draft = None;
+                            this.store.apply_remote_thread_opened(
+                                "host-p1-12".into(),
+                                remote_summary.clone(),
+                                TranscriptPage {
+                                    thread_id: "rthr-p1-12".into(),
+                                    items: vec![
+                                        SequencedTranscriptItem {
+                                            item_seq: 1,
+                                            item: TranscriptItem::user("ru-1", "hi", "13:00"),
+                                        },
+                                        SequencedTranscriptItem {
+                                            item_seq: 2,
+                                            item: TranscriptItem::assistant(
+                                                "ra-2",
+                                                "远端可置顶回复",
+                                                "13:01",
+                                                false,
+                                            ),
+                                        },
+                                    ],
+                                    earliest_seq: Some(1),
+                                    latest_seq: Some(2),
+                                    total_items: 2,
+                                    has_more: false,
+                                    has_newer: false,
+                                    payload_blobs: Vec::new(),
+                                },
+                                2,
+                            );
+                            this.store
+                                .apply_remote_capabilities_loaded(RemoteCapabilitiesResponse {
+                                    host_id: "host-p1-12".into(),
+                                    shared_workspace_id: Some("sws-p1-12".into()),
+                                    harnesses: vec![HarnessKind::Codex],
+                                    models_by_harness: Default::default(),
+                                    capabilities: PeerCapabilities::all(),
+                                    features: vec![
+                                        FEATURE_CONTEXT_PROPOSALS_V1.into(),
+                                        FEATURE_PINNED_OUTPUTS_V1.into(),
+                                        FEATURE_REMOTE_STEER_V1.into(),
+                                    ],
+                                });
+
+                            let mut refresh_anchors = false;
+                            let prop = ContextProposal {
+                                proposal_id: "prop-remote-1".into(),
+                                proposal_seq: 1,
+                                thread_id: "rthr-p1-12".into(),
+                                project_id: "sws-p1-12".into(),
+                                source_item_id: None,
+                                source_item_seq: None,
+                                payload: ContextProposalPayload::Fact {
+                                    topic_key: "remote.rule".into(),
+                                    fact_kind: FactKind::TaskConstraint,
+                                    content: "远端上下文保留测试规则".into(),
+                                    suggested_scope: FactScopeKind::Thread,
+                                },
+                                status: ContextProposalStatus::Pending,
+                                created_at_ms: 2001,
+                            };
+                            this.apply_core_event(
+                                CoreEvent::RemoteContextProposalsLoaded {
+                                    host_id: "host-p1-12".into(),
+                                    thread_id: "rthr-p1-12".into(),
+                                    supported: true,
+                                    pending_proposals: vec![prop],
+                                },
+                                &mut refresh_anchors,
+                                window,
+                                cx,
+                            );
+                            assert_eq!(
+                                this.remote_context_proposals
+                                    .get(&remote_key)
+                                    .map(Vec::len),
+                                Some(1)
+                            );
+
+                            this.apply_core_event(
+                                CoreEvent::RemotePinnedOutputsLoaded {
+                                    host_id: "host-p1-12".into(),
+                                    thread_id: "rthr-p1-12".into(),
+                                    supported: true,
+                                    pinned_outputs: vec![ThreadPinnedOutput {
+                                        thread_id: "rthr-p1-12".into(),
+                                        item_id: "ra-2".into(),
+                                        item_seq: 2,
+                                        preview_text: "远端可置顶回复".into(),
+                                        pinned_at_ms: 2002,
+                                    }],
+                                },
+                                &mut refresh_anchors,
+                                window,
+                                cx,
+                            );
+                            assert!(this.active_remote_supports_pinned_outputs());
+                            assert!(this.store.active_display_is_output_pinned("ra-2"));
+                        });
+
+                        // Render the full remote thread with BOTH Proposal Tray AND Pinned Output Capsule visible!
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+
+                        let tray_global = cx
+                            .try_global::<crate::thread::context_proposals::ActiveThreadProposalTrayGlobal>()
+                            .expect("ActiveThreadProposalTrayGlobal must be set");
+                        assert!(tray_global.visible);
+                        assert_eq!(tray_global.inspector.pending_proposals.len(), 1);
+
+                        // Verify live push clears proposal & legacy host pinned_outputs=unsupported is graceful no-op.
+                        shell_for_async.update(cx, |this, cx| {
+                            let mut refresh_anchors = false;
+                            this.apply_core_event(
+                                CoreEvent::RemoteThreadUpdated {
+                                    host_id: "host-p1-12".into(),
+                                    thread_id: "rthr-p1-12".into(),
+                                    update: RemoteThreadViewUpdate::ContextProposalsUpdated {
+                                        thread_id: "rthr-p1-12".into(),
+                                        pending_count: 0,
+                                        pending_proposals: Vec::new(),
+                                    },
+                                    latest_seq: Some(2),
+                                },
+                                &mut refresh_anchors,
+                                window,
+                                cx,
+                            );
+                            assert!(
+                                this.remote_context_proposals
+                                    .get(&remote_key)
+                                    .is_none_or(Vec::is_empty)
+                            );
+
+                            this.apply_core_event(
+                                CoreEvent::RemotePinnedOutputsLoaded {
+                                    host_id: "host-p1-12".into(),
+                                    thread_id: "rthr-p1-12".into(),
+                                    supported: false,
+                                    pinned_outputs: Vec::new(),
+                                },
+                                &mut refresh_anchors,
+                                window,
+                                cx,
+                            );
+                            assert!(!this.active_remote_supports_pinned_outputs());
+                            this.toggle_pin_thread_output(
+                                "rthr-p1-12".into(),
+                                "ra-2".into(),
+                                "远端可置顶回复".into(),
+                                cx,
+                            );
+                            assert!(this.store.active_display_pinned_outputs().is_empty());
+                        });
+                    });
+
+                    let _ = done_tx_async.send(run_res.map_err(|e| format!("{e:?}")));
+                    let _ = cx.update(|_, cx| cx.quit());
+                })
+                .detach();
+
+            shell
+        });
+
+        cx.spawn(async move |cx| {
+            if let Err(err) = opened.await {
+                let _ = done_tx.send(Err(format!("open_window failed: {err:?}")));
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("wo211b GPUI test timed out")
+        .expect("wo211b GPUI test failed");
+}

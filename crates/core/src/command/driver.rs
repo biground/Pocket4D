@@ -1272,6 +1272,136 @@ impl CoreWorker {
                     });
                 }
             },
+            WorkerAsyncResult::RemoteContextProposalsLoaded {
+                host_id,
+                thread_id,
+                result,
+            } => match result {
+                Ok((pending_proposals, supported)) => {
+                    self.emit(CoreEvent::RemoteContextProposalsLoaded {
+                        host_id,
+                        thread_id,
+                        pending_proposals,
+                        supported,
+                    });
+                }
+                Err(err) if err.is_unsupported_method() || err.status_code == 403 => {
+                    self.emit(CoreEvent::RemoteContextProposalsLoaded {
+                        host_id,
+                        thread_id,
+                        pending_proposals: Vec::new(),
+                        supported: false,
+                    });
+                }
+                Err(_) => {
+                    // Graceful silent empty state for best-effort proposal refresh on offline/legacy hosts.
+                    self.emit(CoreEvent::RemoteContextProposalsLoaded {
+                        host_id,
+                        thread_id,
+                        pending_proposals: Vec::new(),
+                        supported: false,
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteContextProposalResolved {
+                operation_id,
+                host_id,
+                thread_id,
+                proposal_id,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    self.emit(CoreEvent::RemoteContextProposalResolved {
+                        operation_id,
+                        host_id: resp.host_id,
+                        thread_id: resp.thread_id,
+                        proposal_id: resp.proposal_id,
+                        ok: true,
+                        already_resolved: resp.already_resolved,
+                        pending_proposals: resp.pending_proposals,
+                        error_message: None,
+                    });
+                }
+                Err(err) if err.is_unsupported_method() => {
+                    self.emit(CoreEvent::RemoteContextProposalResolved {
+                        operation_id,
+                        host_id: host_id.clone(),
+                        thread_id,
+                        proposal_id,
+                        ok: false,
+                        already_resolved: false,
+                        pending_proposals: Vec::new(),
+                        error_message: Some(
+                            "远端主机版本较旧，暂不支持远端审批上下文记忆提议".to_string(),
+                        ),
+                    });
+                    self.emit(CoreEvent::RemoteRpcUnsupported {
+                        host_id,
+                        method: METHOD_RESOLVE_CONTEXT_PROPOSAL.to_string(),
+                        message: "远端主机版本较旧，暂不支持远端审批上下文记忆提议".to_string(),
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::RemoteContextProposalResolved {
+                        operation_id,
+                        host_id,
+                        thread_id,
+                        proposal_id,
+                        ok: false,
+                        already_resolved: false,
+                        pending_proposals: Vec::new(),
+                        error_message: Some(err.to_string()),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemotePinnedOutputsLoaded {
+                host_id,
+                thread_id,
+                result,
+            } => match result {
+                Ok((pinned_outputs, supported)) => {
+                    self.emit(CoreEvent::RemotePinnedOutputsLoaded {
+                        host_id,
+                        thread_id,
+                        pinned_outputs,
+                        supported,
+                    });
+                }
+                Err(_) => {
+                    self.emit(CoreEvent::RemotePinnedOutputsLoaded {
+                        host_id,
+                        thread_id,
+                        pinned_outputs: Vec::new(),
+                        supported: false,
+                    });
+                }
+            },
+            WorkerAsyncResult::RemotePinnedOutputUpdated {
+                host_id,
+                thread_id,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    self.emit(CoreEvent::RemotePinnedOutputsUpdated {
+                        host_id: resp.host_id,
+                        thread_id: resp.thread_id,
+                        pinned_outputs: resp.pinned_outputs,
+                    });
+                }
+                Err(err) if err.is_unsupported_method() => {
+                    self.emit(CoreEvent::RemoteRpcUnsupported {
+                        host_id,
+                        method: METHOD_SET_PINNED_OUTPUT.to_string(),
+                        message: "远端主机版本较旧，暂不支持远端消息置顶书签".to_string(),
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("SetRemotePinnedOutput({host_id}/{thread_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
             WorkerAsyncResult::RemoteDelegateStartFinished {
                 local_delegation_id,
                 target_host_id,

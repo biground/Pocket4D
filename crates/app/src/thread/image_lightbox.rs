@@ -1360,9 +1360,13 @@ impl ChatImageLightbox {
                 .as_deref()
                 .map(|err| format!("原图校验或加载失败，无法复制：{err}"))
                 .unwrap_or_else(|| "原图尚未加载或文件不可读，无法复制".to_string());
-            if let Some(sh) = shell.upgrade() {
-                sh.update(cx, |this, cx| {
-                    this.show_toast(ToastTone::Error, reason, cx);
+            if shell.upgrade().is_some() {
+                cx.defer(move |cx| {
+                    if let Some(sh) = shell.upgrade() {
+                        sh.update(cx, |this, cx| {
+                            this.show_toast(ToastTone::Error, reason, cx);
+                        });
+                    }
                 });
             }
             cx.notify();
@@ -1424,26 +1428,32 @@ impl ChatImageLightbox {
                                 cx.notify();
                             });
                         }));
-                        if let Some(sh) = view.shell.upgrade() {
-                            sh.update(cx, |this, cx| {
-                                this.show_toast(
-                                    ToastTone::Success,
-                                    COPIED_IMAGE_TOAST_MESSAGE,
-                                    cx,
-                                );
-                            });
-                        }
+                        let toast_shell = view.shell.clone();
+                        cx.defer(move |cx| {
+                            if let Some(sh) = toast_shell.upgrade() {
+                                sh.update(cx, |this, cx| {
+                                    this.show_toast(
+                                        ToastTone::Success,
+                                        COPIED_IMAGE_TOAST_MESSAGE,
+                                        cx,
+                                    );
+                                });
+                            }
+                        });
                     }
                     Err(err) => {
-                        if let Some(sh) = view.shell.upgrade() {
-                            sh.update(cx, |this, cx| {
-                                this.show_toast(
-                                    ToastTone::Error,
-                                    format!("复制图片失败：{err}"),
-                                    cx,
-                                );
-                            });
-                        }
+                        let toast_shell = view.shell.clone();
+                        cx.defer(move |cx| {
+                            if let Some(sh) = toast_shell.upgrade() {
+                                sh.update(cx, |this, cx| {
+                                    this.show_toast(
+                                        ToastTone::Error,
+                                        format!("复制图片失败：{err}"),
+                                        cx,
+                                    );
+                                });
+                            }
+                        });
                     }
                 }
                 cx.notify();

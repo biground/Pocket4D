@@ -123,7 +123,7 @@ use crate::model::{
 use crate::theme::ToolCategory;
 pub use crate::peer::{
     FEATURE_CONTEXT_PROPOSALS_V1, FEATURE_PINNED_OUTPUTS_V1, FEATURE_REMOTE_PERMISSION_MODE_V1,
-    FEATURE_THREAD_REFERENCES_V1,
+    FEATURE_REMOTE_STEER_V1, FEATURE_THREAD_REFERENCES_V1,
 };
 use crate::peer::{
     AcpLiveDiscoverySpec, ActiveRemoteIndexSubHandle, ActiveRemoteStreamHandle,
@@ -2119,6 +2119,32 @@ enum WorkerAsyncResult {
         host_id: String,
         task_id: String,
         result: Result<RemoteToggleScheduledTaskResponse, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `list_context_proposals` RPC (`WO-207`, `WO-211B`).
+    RemoteContextProposalsLoaded {
+        host_id: String,
+        thread_id: String,
+        result: Result<(Vec<crate::context::ContextProposal>, bool), PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `resolve_context_proposal` RPC (`WO-207`, `WO-211B`).
+    RemoteContextProposalResolved {
+        operation_id: String,
+        host_id: String,
+        thread_id: String,
+        proposal_id: String,
+        result: Result<RemoteResolveContextProposalResponse, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `list_pinned_outputs` RPC (`WO-209`, `WO-211B`).
+    RemotePinnedOutputsLoaded {
+        host_id: String,
+        thread_id: String,
+        result: Result<(Vec<crate::model::ThreadPinnedOutput>, bool), PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `set_pinned_output` RPC (`WO-209`, `WO-211B`).
+    RemotePinnedOutputUpdated {
+        host_id: String,
+        thread_id: String,
+        result: Result<RemotePinnedOutputsResponse, PeerRpcError>,
     },
     /// Completed remote delegation `delegate_start` RPC initiated by a local tool call (`M6-04`).
     RemoteDelegateStartFinished {

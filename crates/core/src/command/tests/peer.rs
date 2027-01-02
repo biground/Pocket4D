@@ -759,6 +759,7 @@ fn m6_06_send_remote_thread_prompt_rewrites_local_reference_to_cross_host_uri() 
             shared_workspace_id: Some("sws-b-send".into()),
             content: "请结合本机排查记录继续分析".into(),
             references: vec![local_ref],
+            steer: false,
             draft_key: draft_key.clone(),
             draft_version: 3,
             submission_id: "sub-peer-1".into(),

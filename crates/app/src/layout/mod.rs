@@ -1414,6 +1414,12 @@ pub struct WorkbenchShell {
     quota_backcalc_task: Option<Task<()>>,
     global_delegation_routes: workbench_core::context::GlobalDelegationRoutes,
     thread_context_inspectors: BTreeMap<String, workbench_core::command::ThreadContextInspectorSnapshot>,
+    /// Host-scoped remote pending context retention proposals keyed by `remote::<host_id>::<thread_id>` (`WO-207`, `WO-211B`).
+    remote_context_proposals: BTreeMap<String, Vec<workbench_core::context::ContextProposal>>,
+    /// Tracks whether the active remote thread's host confirmed WO-209 `pinned_outputs_v1` support (`WO-211B`).
+    remote_pinned_outputs_supported: BTreeMap<String, bool>,
+    /// In-flight remote `@file` `list_dir` queries keyed by `(host_id, shared_workspace_id, dir_rel)` (`WO-211B`).
+    remote_mention_loading_dirs: BTreeSet<(String, String, String)>,
     context_facts_tab: crate::composer::ContextFactsPopoverTab,
     pending_paste_guard: Option<crate::composer::PendingPasteGuardState>,
     proposal_trays: BTreeMap<String, crate::thread::context_proposals::ThreadProposalTrayState>,
@@ -1801,8 +1807,12 @@ impl WorkbenchShell {
         {
             let weak = cx.weak_entity();
             prompt_nav.list_state.set_scroll_handler(move |_, _, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.on_prompt_nav_list_scrolled(cx);
+                let weak = weak.clone();
+                // Defer until GPUI releases `ListState`'s internal `RefCell` borrow (`WO-211B`).
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.on_prompt_nav_list_scrolled(cx);
+                    });
                 });
             });
         }
@@ -2524,7 +2534,7 @@ impl WorkbenchShell {
                 |this, state, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::Change) {
                         let val = state.read(cx).value().to_string();
-                        if let Some(tid) = this.store.active_thread_id.clone()
+                        if let Some(tid) = this.active_proposal_tray_key()
                             && let Some(tray) = this.proposal_trays.get_mut(&tid)
                         {
                             let mut cleared_pid = None;
@@ -2550,7 +2560,7 @@ impl WorkbenchShell {
                 |this, state, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::Change) {
                         let val = state.read(cx).value().to_string();
-                        if let Some(tid) = this.store.active_thread_id.clone()
+                        if let Some(tid) = this.active_proposal_tray_key()
                             && let Some(tray) = this.proposal_trays.get_mut(&tid)
                         {
                             let mut cleared_pid = None;
@@ -2576,7 +2586,7 @@ impl WorkbenchShell {
                 |this, state, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::Change) {
                         let val = state.read(cx).value().to_string();
-                        if let Some(tid) = this.store.active_thread_id.clone()
+                        if let Some(tid) = this.active_proposal_tray_key()
                             && let Some(tray) = this.proposal_trays.get_mut(&tid)
                             && let Some(draft) = tray.active_edit.as_mut()
                         {
@@ -2592,7 +2602,7 @@ impl WorkbenchShell {
                 |this, state, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::Change) {
                         let val = state.read(cx).value().to_string();
-                        if let Some(tid) = this.store.active_thread_id.clone()
+                        if let Some(tid) = this.active_proposal_tray_key()
                             && let Some(tray) = this.proposal_trays.get_mut(&tid)
                             && let Some(draft) = tray.active_edit.as_mut()
                         {
@@ -3029,6 +3039,9 @@ impl WorkbenchShell {
             quota_backcalc_task: None,
             global_delegation_routes: workbench_core::context::GlobalDelegationRoutes::default(),
             thread_context_inspectors: BTreeMap::new(),
+            remote_context_proposals: BTreeMap::new(),
+            remote_pinned_outputs_supported: BTreeMap::new(),
+            remote_mention_loading_dirs: BTreeSet::new(),
             context_facts_tab: crate::composer::ContextFactsPopoverTab::default(),
             pending_paste_guard: None,
             proposal_trays: BTreeMap::new(),
@@ -5107,6 +5120,7 @@ impl WorkbenchShell {
                 self.dispatch_core_command(UiCommand::LoadRemoteCapabilities {
                     host_id: remote.host_id.clone(),
                     shared_workspace_id: Some(remote.shared_workspace_id.clone()),
+                    refresh: true,
                 });
                 cx.notify();
                 return;
@@ -5115,6 +5129,7 @@ impl WorkbenchShell {
                 self.dispatch_core_command(UiCommand::LoadRemoteCapabilities {
                     host_id: draft.host_id.clone(),
                     shared_workspace_id: Some(draft.shared_workspace_id.clone()),
+                    refresh: true,
                 });
                 cx.notify();
                 return;

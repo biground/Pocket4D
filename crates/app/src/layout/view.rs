@@ -3879,15 +3879,41 @@ impl Render for WorkbenchShell {
         cx.set_global(self.build_composer_long_session_state());
         cx.set_global(self.build_composer_thread_timers_state());
         let ctx_facts_state = self.build_composer_context_facts_state();
-        let active_tray_visible = ctx_facts_state.is_visible(self.store.is_remote_composer_target());
-        let active_tray = ctx_facts_state
-            .thread_id
-            .as_deref()
-            .and_then(|tid| self.proposal_trays.get(tid).cloned())
-            .unwrap_or_default();
+        let (active_tray_visible, active_tray_inspector, active_tray) =
+            if let Some(remote) = self.store.active_remote_thread.as_ref() {
+                let remote_key = remote.draft_key();
+                let pending_proposals = self
+                    .remote_context_proposals
+                    .get(&remote_key)
+                    .cloned()
+                    .unwrap_or_default();
+                let tray = self
+                    .proposal_trays
+                    .get(&remote_key)
+                    .cloned()
+                    .unwrap_or_default();
+                let visible = !pending_proposals.is_empty() || tray.superseded_notice.is_some();
+                let inspector = workbench_core::command::ThreadContextInspectorSnapshot {
+                    thread_id: remote.summary.thread_id.clone(),
+                    workspace_id: remote.shared_workspace_id.clone(),
+                    harness: remote.summary.harness,
+                    pending_proposals,
+                    context_proposal_tool_ready: true,
+                    ..Default::default()
+                };
+                (visible, inspector, tray)
+            } else {
+                let visible = ctx_facts_state.is_visible(self.store.is_remote_composer_target());
+                let tray = ctx_facts_state
+                    .thread_id
+                    .as_deref()
+                    .and_then(|tid| self.proposal_trays.get(tid).cloned())
+                    .unwrap_or_default();
+                (visible, ctx_facts_state.inspector.clone(), tray)
+            };
         cx.set_global(crate::thread::context_proposals::ActiveThreadProposalTrayGlobal {
             visible: active_tray_visible,
-            inspector: ctx_facts_state.inspector.clone(),
+            inspector: active_tray_inspector,
             tray: active_tray,
             key_input: self.proposal_edit_key_input.clone(),
             content_textarea: self.proposal_edit_content_textarea.clone(),
@@ -4388,6 +4414,40 @@ impl Render for WorkbenchShell {
         // Refresh O(1) prompt anchor cache before taking shared store borrows (`WO-174`).
         self.refresh_cached_prompt_anchors();
 
+        // Pre-fetch thumbnails for the currently previewed Prompt Navigator card BEFORE borrowing
+        // `&self.store` / rendering child elements so `render_free_preview_card` NEVER calls
+        // `shell_entity.update(cx, ...)` re-entrantly during `WorkbenchShell::render` (`WO-211B` P1-5).
+        let prompt_nav_preview_thumbs: Vec<Option<std::sync::Arc<gpui::Image>>> =
+            if self.prompt_nav.is_open()
+                && let Some(preview_ix) = self.prompt_nav.preview_anchor_idx
+                && let Some(anchor) = self.cached_prompt_anchors.anchors().get(preview_ix)
+                && let Some(raw_ix) = self
+                    .cached_prompt_anchors
+                    .anchor_raw_indices()
+                    .get(preview_ix)
+                    .copied()
+                    .flatten()
+            {
+                let preview_images: Vec<workbench_core::model::ImageAttachment> = self
+                    .store
+                    .active_display_thread()
+                    .and_then(|t| t.transcript.get(raw_ix))
+                    .filter(|item| item.id() == anchor.item_id)
+                    .and_then(|item| match item {
+                        workbench_core::model::TranscriptItem::UserMessage { images, .. } => {
+                            Some(images.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                preview_images
+                    .iter()
+                    .map(|att| self.ensure_thread_thumbnail(att))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
         // Borrow store & shell caches directly without per-frame cloning (`V4-01`).
         let default_new_thread_harness =
             self.resolved_default_harness_for(&self.store.active_workspace_id, cx);
@@ -4749,6 +4809,7 @@ impl Render for WorkbenchShell {
                     active_prompt_anchor_index,
                     prompt_nav,
                     prompt_nav_search_input,
+                    prompt_nav_preview_thumbs: &prompt_nav_preview_thumbs,
                     find_bar_state: &self.find_bar,
                     find_bar_input: &self.find_bar_input,
                     find_bar_right_inset_px:

@@ -884,6 +884,7 @@ fn wo210_ui_command_create_and_send_remote_thread_end_to_end_preserves_reference
             shared_workspace_id: Some(sws_id),
             content: "追问携带同机引用".into(),
             references: vec![target_ref],
+            steer: false,
             draft_key: format!("remote:{}:{}", server.host_id, opened_tid),
             draft_version: 1,
             submission_id: "sub-wo210-send-1".into(),

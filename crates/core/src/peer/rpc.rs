@@ -116,6 +116,7 @@ pub const FEATURE_CONTEXT_PROPOSALS_V1: &str = "context_proposals_v1";
 pub const FEATURE_PINNED_OUTPUTS_V1: &str = "pinned_outputs_v1";
 pub const FEATURE_THREAD_REFERENCES_V1: &str = "thread_references_v1";
 pub const FEATURE_REMOTE_PERMISSION_MODE_V1: &str = "remote_permission_mode_v1";
+pub const FEATURE_REMOTE_STEER_V1: &str = "remote_steer_v1";
 
 /// Computes the canonical remote delegation `payload_hash` shared between caller and callee,
 /// including optional `model_id`, `thinking_level`, `worktree_branch`, and `worktree_base_ref`
@@ -1614,9 +1615,9 @@ pub struct RemoteThreadSendParams {
     /// so the callee persists clean `UserMessage.content` + structured `annotations` (`WO-120A`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<DraftAnnotation>,
-    /// Explicitly steers an active running turn when `true` (`WO-198`).
+    /// Explicitly steers an active running turn when `true` (`WO-198` / `WO-211B`).
     /// Omitted on the wire when `false` for 100% compatibility with older hosts using `deny_unknown_fields`.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub steer: bool,
     /// Validated host-ingested image attachments stored under host `attachments_dir` (`WO-195`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

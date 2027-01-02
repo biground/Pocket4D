@@ -44,9 +44,10 @@ use crate::model::{
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, PeerGrantDraft, PeerPermissionGrant,
-    RelayTlsConfig, RemoteCapabilitiesResponse, RemoteChangeSummary, RemoteDirEntry,
-    RemoteHostThreadsPage, RemoteInteractionAction, RemotePendingInteraction, RemoteResyncReason,
-    RemoteScheduledTaskSummary, RemoteThreadSummary, RemoteThreadViewUpdate, SharedWorkspaceRecord,
+    RelayTlsConfig, RemoteCapabilitiesResponse, RemoteChangeSummary, RemoteContextProposalDecision,
+    RemoteDirEntry, RemoteHostThreadsPage, RemoteInteractionAction, RemotePendingInteraction,
+    RemotePinnedOutputAction, RemoteResyncReason, RemoteScheduledTaskSummary, RemoteThreadSummary,
+    RemoteThreadViewUpdate, SharedWorkspaceRecord,
 };
 use crate::process::ProcessTreeTelemetry;
 
@@ -998,10 +999,12 @@ pub enum UiCommand {
         host_id: String,
         thread_id: String,
     },
-    /// Queries caller-scoped harnesses, models, and capabilities from a remote paired host (`WO-119C-1`).
+    /// Queries caller-scoped harnesses, models, and capabilities from a remote paired host (`WO-119C-1`, `WO-206`, `WO-211B`).
+    /// When `refresh == true`, asks a WO-206+ host to trigger a live catalog refresh before responding.
     LoadRemoteCapabilities {
         host_id: String,
         shared_workspace_id: Option<String>,
+        refresh: bool,
     },
     /// Updates model/thinking/permission config on an existing remote thread without touching local defaults (`WO-119C-1`, `WO-211A`).
     UpdateRemoteThreadConfig {
@@ -1059,18 +1062,19 @@ pub enum UiCommand {
     /// Closes the active remote thread view, unsubscribes on the peer, and evicts its cache (`M6-05`).
     CloseRemoteThread,
     /// Sends a follow-up user prompt (with optional cross-host thread references) to an open remote
-    /// thread over mTLS `thread_send` (`M6-06`).
+    /// thread over mTLS `thread_send` (`M6-06`, `WO-211B`).
     SendRemoteThreadPrompt {
         host_id: String,
         thread_id: String,
         shared_workspace_id: Option<String>,
         content: String,
         references: Vec<ThreadReference>,
+        steer: bool,
         draft_key: String,
         draft_version: u64,
         submission_id: String,
     },
-    /// Sends a follow-up user prompt with inline annotations to an open remote thread (`V3-11`).
+    /// Sends a follow-up user prompt with inline annotations to an open remote thread (`V3-11`, `WO-211B`).
     SendRemoteAnnotatedPrompt {
         host_id: String,
         thread_id: String,
@@ -1078,13 +1082,14 @@ pub enum UiCommand {
         content: String,
         references: Vec<ThreadReference>,
         annotations: Vec<DraftAnnotation>,
+        steer: bool,
         draft_key: String,
         draft_version: u64,
         submission_id: String,
     },
     /// Cross-host media & file prompt variant: uploads local images/files via WO-195 chunked RPCs
     /// before dispatching `thread_send` (fails cleanly if remote host lacks `attachment_upload_v1`,
-    /// NEVER silently drops images or files, `WO-211A`).
+    /// NEVER silently drops images or files, `WO-211A`, `WO-211B`).
     SendRemoteMediaPrompt {
         host_id: String,
         thread_id: String,
@@ -1094,9 +1099,39 @@ pub enum UiCommand {
         annotations: Vec<DraftAnnotation>,
         images: Vec<crate::model::ImageAttachment>,
         files: Vec<crate::model::FilePathAttachment>,
+        steer: bool,
         draft_key: String,
         draft_version: u64,
         submission_id: String,
+    },
+    /// Loads pending context retention proposals for an authorized remote thread (`WO-207`, `WO-211B`).
+    LoadRemoteContextProposals {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+    },
+    /// Resolves (approve fact / approve credential guide / ignore) a pending context proposal on
+    /// an authorized remote thread (`WO-207`, `WO-211B`).
+    ResolveRemoteContextProposal {
+        operation_id: String,
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        proposal_id: String,
+        decision: RemoteContextProposalDecision,
+    },
+    /// Loads pinned reading-bookmark outputs for an authorized remote thread (`WO-209`, `WO-211B`).
+    LoadRemotePinnedOutputs {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+    },
+    /// Pins, unpins, or clears pinned reading-bookmark outputs on an authorized remote thread (`WO-209`, `WO-211B`).
+    SetRemotePinnedOutput {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        action: RemotePinnedOutputAction,
     },
     /// Resolves a pending approval or structured question on a paired remote host over mTLS
     /// `resolve_interaction` RPC (`V3-06`). Strictly manual desktop UI click only; NEVER exposed
@@ -1474,6 +1509,10 @@ impl UiCommand {
             | Self::SendRemoteMediaPrompt { .. } => {
                 "SendRemoteThreadPrompt"
             }
+            Self::LoadRemoteContextProposals { .. } => "LoadRemoteContextProposals",
+            Self::ResolveRemoteContextProposal { .. } => "ResolveRemoteContextProposal",
+            Self::LoadRemotePinnedOutputs { .. } => "LoadRemotePinnedOutputs",
+            Self::SetRemotePinnedOutput { .. } => "SetRemotePinnedOutput",
             Self::ResolveRemoteInteraction { .. } => "ResolveRemoteInteraction",
             Self::ReconcileRemoteDelegations { .. } => "ReconcileRemoteDelegations",
             Self::RemoteRenameThread { .. } => "RemoteRenameThread",
@@ -2229,6 +2268,39 @@ pub enum CoreEvent {
         host_id: String,
         method: String,
         message: String,
+    },
+    /// Pending context retention proposals loaded for a remote thread (`WO-207`, `WO-211B`).
+    /// When talking to a legacy host lacking `context_proposals_v1`, `supported == false` with empty list.
+    RemoteContextProposalsLoaded {
+        host_id: String,
+        thread_id: String,
+        pending_proposals: Vec<crate::context::ContextProposal>,
+        supported: bool,
+    },
+    /// Correlated outcome of resolving a pending context retention proposal on a remote host (`WO-207`, `WO-211B`).
+    RemoteContextProposalResolved {
+        operation_id: String,
+        host_id: String,
+        thread_id: String,
+        proposal_id: String,
+        ok: bool,
+        already_resolved: bool,
+        pending_proposals: Vec<crate::context::ContextProposal>,
+        error_message: Option<String>,
+    },
+    /// Pinned reading-bookmark outputs loaded for a remote thread (`WO-209`, `WO-211B`).
+    /// When talking to a legacy host lacking `pinned_outputs_v1`, `supported == false` with empty list.
+    RemotePinnedOutputsLoaded {
+        host_id: String,
+        thread_id: String,
+        pinned_outputs: Vec<ThreadPinnedOutput>,
+        supported: bool,
+    },
+    /// Authoritative remote pinned outputs updated after a `set_pinned_output` RPC (`WO-209`, `WO-211B`).
+    RemotePinnedOutputsUpdated {
+        host_id: String,
+        thread_id: String,
+        pinned_outputs: Vec<ThreadPinnedOutput>,
     },
     /// A local thread was branched via native harness fork or explicit excerpt fallback (`V3-19`).
     ThreadForked {

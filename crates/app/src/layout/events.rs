@@ -2025,6 +2025,7 @@ impl WorkbenchShell {
                     self.dispatch_core_command(UiCommand::LoadRemoteCapabilities {
                         host_id: host_for_caps,
                         shared_workspace_id: Some(opened_sw_id),
+                        refresh: false,
                     });
                 }
                 self.right_files.panel.remote_changes_denied = None;
@@ -2110,6 +2111,40 @@ impl WorkbenchShell {
                         }
                         _ => None,
                     };
+                    if let RemoteThreadViewUpdate::ContextProposalsUpdated {
+                        pending_proposals, ..
+                    } = &update
+                    {
+                        let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                        let mut synth_snap =
+                            workbench_core::command::ThreadContextInspectorSnapshot::default();
+                        synth_snap.thread_id = thread_id.clone();
+                        synth_snap.pending_proposals = pending_proposals.clone();
+                        self.proposal_trays
+                            .entry(remote_key.clone())
+                            .or_default()
+                            .reconcile_with_snapshot(&synth_snap);
+                        if pending_proposals.is_empty() {
+                            self.remote_context_proposals.remove(&remote_key);
+                        } else {
+                            self.remote_context_proposals
+                                .insert(remote_key, pending_proposals.clone());
+                        }
+                    }
+                    if let RemoteThreadViewUpdate::PinnedOutputsUpdated { pinned_outputs, .. } =
+                        &update
+                    {
+                        let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                        self.remote_pinned_outputs_supported
+                            .insert(remote_key, true);
+                        self.store.apply_remote_pinned_outputs_updated(
+                            &host_id,
+                            &thread_id,
+                            pinned_outputs.clone(),
+                        );
+                        self.sync_pinned_capsule_with_viewport();
+                        self.sync_prompt_nav_preview_top_clearance();
+                    }
                     if let RemoteThreadViewUpdate::InteractionResolved { interaction_id, .. } =
                         &update
                     {
@@ -2362,11 +2397,18 @@ impl WorkbenchShell {
                         self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
                     }
                     self.ensure_question_inputs_for_active_thread(window, cx);
+                    if is_active_same {
+                        let _ = self.complete_pending_pinned_jump_if_ready(&remote_key, cx);
+                        self.sync_pinned_capsule_with_viewport();
+                    }
                 }
                 true
             }
             CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
                 let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                self.remote_context_proposals.remove(&remote_key);
+                self.remote_pinned_outputs_supported.remove(&remote_key);
+                self.proposal_trays.remove(&remote_key);
                 self.evict_remote_thumb_cache(cx);
                 self.clear_stop_pending_for(&remote_key);
                 if self
@@ -2771,12 +2813,20 @@ impl WorkbenchShell {
                 shared_workspace_id,
                 relative_path,
                 entries,
-            } => self.right_files.remote_files.apply_dir_loaded(
-                &host_id,
-                &shared_workspace_id,
-                relative_path,
-                entries,
-            ),
+            } => {
+                let was_mention_load = self.remote_mention_loading_dirs.remove(&(
+                    host_id.clone(),
+                    shared_workspace_id.clone(),
+                    relative_path.clone(),
+                ));
+                let applied = self.right_files.remote_files.apply_dir_loaded(
+                    &host_id,
+                    &shared_workspace_id,
+                    relative_path,
+                    entries,
+                );
+                applied || was_mention_load
+            }
             CoreEvent::RemoteWorkspaceFileLoaded {
                 host_id,
                 shared_workspace_id,
@@ -3707,6 +3757,111 @@ impl WorkbenchShell {
                     .reconcile_with_snapshot(&snapshot);
                 self.thread_context_inspectors
                     .insert(snapshot.thread_id.clone(), snapshot);
+                true
+            }
+            CoreEvent::RemoteContextProposalsLoaded {
+                host_id,
+                thread_id,
+                pending_proposals,
+                supported: _,
+            } => {
+                let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                let mut synth_snap =
+                    workbench_core::command::ThreadContextInspectorSnapshot::default();
+                synth_snap.thread_id = thread_id;
+                synth_snap.pending_proposals = pending_proposals.clone();
+                self.proposal_trays
+                    .entry(remote_key.clone())
+                    .or_default()
+                    .reconcile_with_snapshot(&synth_snap);
+                if pending_proposals.is_empty() {
+                    self.remote_context_proposals.remove(&remote_key);
+                } else {
+                    self.remote_context_proposals
+                        .insert(remote_key, pending_proposals);
+                }
+                true
+            }
+            CoreEvent::RemoteContextProposalResolved {
+                operation_id,
+                host_id,
+                thread_id,
+                proposal_id: _,
+                ok,
+                already_resolved,
+                pending_proposals,
+                error_message,
+            } => {
+                let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                let mut matched_tray = self
+                    .proposal_trays
+                    .get_mut(&remote_key)
+                    .is_some_and(|tray| {
+                        tray.on_mutation_result(&operation_id, ok, error_message.as_deref())
+                    });
+                if !matched_tray {
+                    for tray in self.proposal_trays.values_mut() {
+                        if tray.on_mutation_result(&operation_id, ok, error_message.as_deref()) {
+                            matched_tray = true;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    let mut synth_snap =
+                        workbench_core::command::ThreadContextInspectorSnapshot::default();
+                    synth_snap.thread_id = thread_id;
+                    synth_snap.pending_proposals = pending_proposals.clone();
+                    self.proposal_trays
+                        .entry(remote_key.clone())
+                        .or_default()
+                        .reconcile_with_snapshot(&synth_snap);
+                    if pending_proposals.is_empty() {
+                        self.remote_context_proposals.remove(&remote_key);
+                    } else {
+                        self.remote_context_proposals
+                            .insert(remote_key, pending_proposals);
+                    }
+                    if matched_tray {
+                        let msg = if already_resolved {
+                            "该提议已在远端主机处理"
+                        } else {
+                            "远端主动记忆审批已同步"
+                        };
+                        self.show_toast(crate::theme::ToastTone::Success, msg, cx);
+                    }
+                } else if let Some(ref err) = error_message {
+                    self.show_toast(crate::theme::ToastTone::Error, err.clone(), cx);
+                }
+                true
+            }
+            CoreEvent::RemotePinnedOutputsLoaded {
+                host_id,
+                thread_id,
+                pinned_outputs,
+                supported,
+            } => {
+                let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                self.remote_pinned_outputs_supported
+                    .insert(remote_key, supported);
+                self.store
+                    .apply_remote_pinned_outputs_updated(&host_id, &thread_id, pinned_outputs);
+                self.sync_pinned_capsule_with_viewport();
+                self.sync_prompt_nav_preview_top_clearance();
+                true
+            }
+            CoreEvent::RemotePinnedOutputsUpdated {
+                host_id,
+                thread_id,
+                pinned_outputs,
+            } => {
+                let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                self.remote_pinned_outputs_supported
+                    .insert(remote_key, true);
+                self.store
+                    .apply_remote_pinned_outputs_updated(&host_id, &thread_id, pinned_outputs);
+                self.sync_pinned_capsule_with_viewport();
+                self.sync_prompt_nav_preview_top_clearance();
                 true
             }
             CoreEvent::ContextMutationResult {
